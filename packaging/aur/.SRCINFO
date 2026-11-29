@@ -16,6 +16,6 @@ pkgbase = packsync-bin
 	conflicts = packsync
 	options = !strip
 	source = packsync-bin-0.3.0.tar.gz::https://github.com/calvintugman/packsync/releases/download/v0.3.0/packsync-0.3.0-linux-x86_64.tar.gz
-	sha256sums = SKIP
+	sha256sums = 68cd57c51d0b34a5737b9750e299b71db674bf9c405b7faaab63c0135895fa7c
 
 pkgname = packsync-bin
