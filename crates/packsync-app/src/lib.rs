@@ -21,6 +21,6 @@ pub mod settings;
 
 pub use app::{App, AppOptions, DiscoveredView, RestoreCloudRequest, SettingsUpdate, StorageWrapper};
 pub use events::{AppEvent, ErrorView, EventBus, JobInfo, JobState};
-pub use launch::{HookOutcome, LaunchOptions, LaunchOutcome, LaunchTiming};
+pub use launch::{HookOutcome, LaunchOptions, LaunchOutcome, LaunchTiming, is_connectivity_error};
 pub use paths::AppPaths;
 pub use settings::{OfflinePolicy, Settings, StorageSetting};

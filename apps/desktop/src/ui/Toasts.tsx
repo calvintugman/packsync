@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { createPortal } from "react-dom";
 import { useAppState, useStore } from "../state/context";
 import type { Toast } from "../state/store";
 import { Button } from "./controls";
@@ -23,11 +24,12 @@ export function Toasts() {
   const store = useStore();
   const toasts = useAppState((s) => s.toasts);
   if (toasts.length === 0) return null;
-  return (
+  const content = (
     <div className="toasts" aria-live="polite">
       {toasts.map((t) => (
         <ToastItem key={t.id} t={t} onClose={() => store.dismissToast(t.id)} />
       ))}
     </div>
   );
+  return typeof document !== "undefined" ? createPortal(content, document.body) : content;
 }

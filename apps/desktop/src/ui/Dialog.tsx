@@ -1,9 +1,13 @@
 import { useEffect, useId, useRef } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "./controls";
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+let openDialogCount = 0;
+let savedBodyOverflow: string | null = null;
 
 interface DialogProps {
   title: string;
@@ -22,11 +26,23 @@ export function Dialog({ title, onClose, children, footer, wide, locked }: Dialo
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
+    if (openDialogCount === 0) {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+    }
+    openDialogCount += 1;
     const node = ref.current;
     // Focus lands on the dialog itself (so its title is announced) or on the control that asked for it;
     // never on a button that an accidental Enter would press.
     (node?.querySelector<HTMLElement>("[data-autofocus]") ?? node)?.focus();
-    return () => previous?.focus?.();
+    return () => {
+      openDialogCount = Math.max(0, openDialogCount - 1);
+      if (openDialogCount === 0 && savedBodyOverflow !== null) {
+        document.body.style.overflow = savedBodyOverflow;
+        savedBodyOverflow = null;
+      }
+      previous?.focus?.();
+    };
   }, []);
 
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
@@ -59,7 +75,7 @@ export function Dialog({ title, onClose, children, footer, wide, locked }: Dialo
     }
   }
 
-  return (
+  const content = (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && !locked && onClose()}>
       <div
         ref={ref}
@@ -79,4 +95,6 @@ export function Dialog({ title, onClose, children, footer, wide, locked }: Dialo
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(content, document.body) : content;
 }

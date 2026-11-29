@@ -92,6 +92,7 @@ pub fn completeness_gaps(remote: &Remote, m: &Manifest, own: &LocalBlobs, deep: 
     let db = &remote.db;
     let have = |h: Hash| -> Result<bool> { Ok(own.contains(&h) || db.blob_lookup(h)?.is_some()) };
     let mut g = Gaps::default();
+    let mut remote_recipes: Vec<(&crate::manifest::Entry, Hash)> = vec![];
     for e in m.entries.iter().filter(|e| e.is_file() && e.s > 0) {
         ctx.check()?;
         let top = match (e.r, e.h) {
@@ -105,27 +106,62 @@ pub fn completeness_gaps(remote: &Remote, m: &Manifest, own: &LocalBlobs, deep: 
             continue;
         }
         let Some(r) = e.r.filter(|_| deep) else { continue };
-        let recipe = match own.read(&r)? {
-            Some(b) => Ok(b),
-            None => remote.read_blob(r, ctx),
-        };
-        match recipe.and_then(|b| crate::manifest::Recipe::decode(&b, e.s)) {
-            Ok(rc) => {
-                for (c, _) in rc.chunks {
-                    if !have(c)? {
-                        g.blobs += 1;
-                        g.paths.insert(e.p.clone());
+        if let Some(b) = own.read(&r)? {
+            match crate::manifest::Recipe::decode(&b, e.s) {
+                Ok(rc) => {
+                    for (c, _) in rc.chunks {
+                        if !have(c)? {
+                            g.blobs += 1;
+                            g.paths.insert(e.p.clone());
+                        }
                     }
                 }
+                Err(err)
+                    if matches!(
+                        err.code(),
+                        crate::error::ErrorCode::CorruptRemote | crate::error::ErrorCode::Invalid
+                    ) =>
+                {
+                    g.blobs += 1;
+                    g.paths.insert(e.p.clone());
+                }
+                Err(err) => return Err(err),
             }
-            // the recipe's pack is gone (read_blob forgets it) or the recipe is damaged
-            Err(err)
-                if matches!(err.code(), crate::error::ErrorCode::CorruptRemote | crate::error::ErrorCode::Invalid) =>
-            {
-                g.blobs += 1;
-                g.paths.insert(e.p.clone());
+        } else {
+            remote_recipes.push((e, r));
+        }
+    }
+    if !remote_recipes.is_empty() {
+        let hashes: Vec<Hash> = remote_recipes.iter().map(|(_, r)| *r).collect();
+        let conc = remote.storage.capabilities().recommended_concurrency.clamp(4, 16);
+        let fetched = remote.read_blobs(&hashes, conc, ctx)?;
+        for (e, r) in remote_recipes {
+            ctx.check()?;
+            let decoded = match fetched.get(&r) {
+                Some(Ok(b)) => crate::manifest::Recipe::decode(b, e.s),
+                Some(Err(err)) => Err(Error::Corrupt(err.to_string())),
+                None => Err(Error::Corrupt(format!("recipe {} was not returned", r.short()))),
+            };
+            match decoded {
+                Ok(rc) => {
+                    for (c, _) in rc.chunks {
+                        if !have(c)? {
+                            g.blobs += 1;
+                            g.paths.insert(e.p.clone());
+                        }
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.code(),
+                        crate::error::ErrorCode::CorruptRemote | crate::error::ErrorCode::Invalid
+                    ) =>
+                {
+                    g.blobs += 1;
+                    g.paths.insert(e.p.clone());
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         }
     }
     Ok(g)
@@ -432,19 +468,24 @@ impl Uploader<'_> {
         }
 
         // ---- 8. visibility, as another device would discover it -------------------------------------------------------
-        ctx.mark("upload: confirm it is listed");
-        match self.remote.list_commits(inst, ctx) {
-            Ok(list) if list.iter().any(|c| c.id == id) => {
-                db.snapshot_set_state(inst, id, SnapshotState::Visible)?;
-                report.state = SnapshotState::Visible;
+        if self.remote.storage.capabilities().list_consistency == crate::storage::Consistency::Strong {
+            db.snapshot_set_state(inst, id, SnapshotState::Visible)?;
+            report.state = SnapshotState::Visible;
+        } else {
+            ctx.mark("upload: confirm it is listed");
+            match self.remote.list_commits(inst, ctx) {
+                Ok(list) if list.iter().any(|c| c.id == id) => {
+                    db.snapshot_set_state(inst, id, SnapshotState::Visible)?;
+                    report.state = SnapshotState::Visible;
+                }
+                Ok(_) => ctx.note(
+                    Phase::Publish,
+                    Level::Info,
+                    "published; waiting for the listing to show the snapshot (eventual consistency)",
+                ),
+                Err(e) if e.exit_code() == crate::error::exit::OFFLINE => {}
+                Err(e) => return Err(e),
             }
-            Ok(_) => ctx.note(
-                Phase::Publish,
-                Level::Info,
-                "published; waiting for the listing to show the snapshot (eventual consistency)",
-            ),
-            Err(e) if e.exit_code() == crate::error::exit::OFFLINE => {}
-            Err(e) => return Err(e),
         }
 
         // ---- cleanup -----------------------------------------------------------------------------------------------------------
@@ -489,38 +530,8 @@ impl Uploader<'_> {
     /// packs a large instance depends on took about 20 seconds on Google Drive — longer than a small
     /// upload itself. With `concurrency` 1 the lookups stay strictly sequential.
     fn stat_packs(&self, ids: &[Hash], ctx: &OpCtx) -> Result<Vec<Option<crate::storage::ObjectInfo>>> {
-        const LOOKUPS_IN_FLIGHT: usize = 16;
-        let workers = if self.concurrency <= 1 { 1 } else { LOOKUPS_IN_FLIGHT }.min(ids.len());
-        let next = AtomicU64::new(0);
-        let failed = std::sync::atomic::AtomicBool::new(false);
-        let slots: Vec<parking_lot::Mutex<Option<Result<Option<crate::storage::ObjectInfo>>>>> =
-            ids.iter().map(|_| parking_lot::Mutex::new(None)).collect();
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    while !failed.load(Ordering::Relaxed) && !ctx.is_cancelled() {
-                        let i = next.fetch_add(1, Ordering::Relaxed) as usize;
-                        let Some(id) = ids.get(i) else { return };
-                        let r = self.remote.stat_pack(*id, ctx);
-                        if r.is_err() {
-                            failed.store(true, Ordering::Relaxed);
-                        }
-                        *slots[i].lock() = Some(r);
-                    }
-                });
-            }
-        });
-        let mut results: Vec<Option<Result<Option<crate::storage::ObjectInfo>>>> =
-            slots.into_iter().map(|m| m.into_inner()).collect();
-        // the first failure in pack order, so the error does not depend on thread timing
-        if let Some(i) = results.iter().position(|r| matches!(r, Some(Err(_)))) {
-            return Err(results.swap_remove(i).expect("just matched").expect_err("just matched"));
-        }
-        ctx.check()?;
-        results
-            .into_iter()
-            .map(|r| r.ok_or_else(|| Error::other("a pack lookup did not run")).and_then(|r| r))
-            .collect()
+        let n = if self.concurrency <= 1 { 1 } else { 16 };
+        self.remote.stat_packs(ids, n, ctx)
     }
 
     /// Preflight check: if the world's staged data cannot fit within the provider's quota or single-object

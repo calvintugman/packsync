@@ -54,6 +54,10 @@ impl Engine {
             self.ensure_idle(&inst)?;
         }
         let (row, how) = mgr.begin(&inst, req.owner, &req.token, req.offline, &patterns)?;
+        if how == crate::session::Begin::Created {
+            self.reset_session_sidecars(&inst);
+            let _ = self.clear_session_checkpoint_indexes(id);
+        }
         let mut playing = vec![];
         if how == crate::session::Begin::Created
             && !req.offline
@@ -73,6 +77,10 @@ impl Engine {
                 let _ = self.write_lease(&inst, &row, ctx); // best effort (offline is fine)
             }
         }
+        if how == crate::session::Begin::Created {
+            self.init_companion_session_meta(&inst, &row, playing.clone());
+        }
+        self.write_companion_status_session(&inst, &row);
         Ok(SessionBegun {
             session: row.id,
             already_owned: how == crate::session::Begin::AlreadyOwned,
@@ -132,29 +140,58 @@ impl Engine {
         ctx: &OpCtx,
     ) -> Result<u32> {
         let started = std::time::Instant::now();
-        let mut written = 0;
-        loop {
-            let Some(s) = self.db.sessions_open(id)?.into_iter().next() else { return Ok(written) };
-            if started.elapsed() > startup && !self.game_process_running(id)? {
-                return Ok(written);
-            }
-            let inst = self.instance(id)?;
-            if self.write_lease(&inst, &s, ctx).is_ok() {
-                written += 1;
-            }
-            if !self.sleeper.sleep(every, ctx) {
-                return Ok(written); // cancelled
-            }
-        }
+        // Checkpoint uploads can take minutes: poll the companion on its own thread so the lease never
+        // waits on one, and cancel whatever it is doing once the lease loop ends
+        let companion_ctx = ctx.child();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let every = std::time::Duration::from_secs(2);
+                while !companion_ctx.is_cancelled() {
+                    let polled = std::time::Instant::now();
+                    let _ = self.companion_poll_session(
+                        id,
+                        crate::companion::DEFAULT_CHECKPOINT_INTERVAL_MS,
+                        &companion_ctx,
+                    );
+                    while polled.elapsed() < every && !companion_ctx.is_cancelled() {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+            });
+            let res = (|| {
+                let mut written = 0;
+                loop {
+                    let Some(s) = self.db.sessions_open(id)?.into_iter().next() else { return Ok(written) };
+                    if started.elapsed() > startup && !self.game_process_running(id)? {
+                        return Ok(written);
+                    }
+                    let inst = self.instance(id)?;
+                    if self.write_lease(&inst, &s, ctx).is_ok() {
+                        written += 1;
+                    }
+                    if !self.sleeper.sleep(every, ctx) {
+                        return Ok(written); // cancelled
+                    }
+                }
+            })();
+            companion_ctx.cancel.cancel();
+            res
+        })
     }
 
-    /// Is a game process of this instance running (found by its command line or working directory, or
-    /// holding a world's lock)?
+    /// Is a game process of this instance running (found by its command line or working directory,
+    /// holding a world's lock, or tracked via an adopted session PID)?
     pub fn game_process_running(&self, id: InstanceId) -> Result<bool> {
         let inst = self.instance(id)?;
         let patterns = self.launcher(&inst.launcher).game_process_patterns(&inst.root);
         let game_dir = if inst.game_root.is_empty() { inst.root.clone() } else { inst.root.join(&inst.game_root) };
-        Ok(!crate::proc::find_writers(&inst.root, &patterns, &[]).is_empty()
+        let adopted_alive = self
+            .db
+            .sessions_open(id)?
+            .into_iter()
+            .any(|s| s.game_pid.is_some_and(|p| crate::proc::pid_alive(p, s.game_start_ms)));
+        Ok(adopted_alive
+            || !crate::proc::find_writers(&inst.root, &patterns, &[]).is_empty()
             || !crate::proc::world_locks_held(&game_dir).is_empty())
     }
 
@@ -185,6 +222,20 @@ impl Engine {
         upload: bool,
         ctx: &OpCtx,
     ) -> Result<EndReport> {
+        let initial = self.db.session_get(session)?.ok_or_else(|| Error::NotFound(format!("session {session}")))?;
+        if initial.state == SessionState::Ended {
+            return Ok(EndReport {
+                outcome: initial.outcome.unwrap_or(SessionOutcome::Clean),
+                snapshot: initial.result_snapshot,
+                kind: None,
+                crash_artifacts: vec![],
+                uploaded: false,
+                upload_error: None,
+            });
+        }
+        let ctx = &ctx.clone().with_instance(initial.instance_id);
+        let _lock = self.lock(initial.instance_id, "end-session")?;
+        // Re-read under the instance lock so two processes closing the same session never snapshot twice.
         let s = self.db.session_get(session)?.ok_or_else(|| Error::NotFound(format!("session {session}")))?;
         if s.state == SessionState::Ended {
             return Ok(EndReport {
@@ -197,19 +248,45 @@ impl Engine {
             });
         }
         let inst = self.instance(s.instance_id)?;
-        let ctx = &ctx.clone().with_instance(inst.id);
-        let _lock = self.lock(inst.id, "end-session")?;
-        // The JVM may still be flushing the world: give writers a moment to disappear.
-        let mut waited = 0;
+        // The JVM may still be flushing the world (especially heavy modpacks on Windows): give writers up to ~30 s,
+        // backing off after the first 2 s to avoid hammering the OS process table.
+        let mut waited_ms = 0u64;
+        let mut checks = 0u32;
         while let Err(e) = self.ensure_idle_ignoring_session(&inst, s.id) {
-            waited += 1;
-            if waited > 40 {
+            ctx.check()?;
+            if waited_ms >= 30_000 {
                 return Err(e);
             }
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            let step_ms = match checks {
+                0..=7 => 250,
+                8..=23 => 500,
+                _ => 1_000,
+            };
+            std::thread::sleep(std::time::Duration::from_millis(step_ms));
+            waited_ms += step_ms;
+            checks += 1;
         }
-        let outcome = classify_exit(&inst.root, &inst.game_root, s.started_ms, exit.exit_code, exit.clean_signal);
         let artifacts = crash_artifacts_since(&inst.root, &inst.game_root, s.started_ms);
+        let companion = self.verified_session_state(&inst, &s);
+        let outcome = if exit.exit_code.is_some_and(|c| c != 0) || !artifacts.is_empty() {
+            SessionOutcome::Crashed
+        } else if let Some(st) = &companion {
+            if st.phase == crate::companion::CompanionPhase::Crashed {
+                SessionOutcome::Crashed
+            } else if matches!(
+                st.phase,
+                crate::companion::CompanionPhase::InWorld | crate::companion::CompanionPhase::Aborted
+            ) && !st.clean_exit
+            {
+                SessionOutcome::Interrupted
+            } else {
+                let clean =
+                    exit.clean_signal || (st.phase == crate::companion::CompanionPhase::ExitedClean && st.clean_exit);
+                classify_exit(&inst.root, &inst.game_root, s.started_ms, exit.exit_code, clean)
+            }
+        } else {
+            classify_exit(&inst.root, &inst.game_root, s.started_ms, exit.exit_code, exit.clean_signal)
+        };
         let quarantine = outcome != SessionOutcome::Clean || inst.state == InstanceState::CrashPending;
         let kind = if quarantine { SnapshotKind::Crash } else { SnapshotKind::Normal };
         let summary = SessionSummary {
@@ -220,11 +297,39 @@ impl Engine {
             base: s.base_snapshot,
             offline: s.offline,
         };
+        let crash_why = if !artifacts.is_empty() {
+            artifacts.join(", ")
+        } else if let Some(st) = companion.as_ref().filter(|st| st.phase == crate::companion::CompanionPhase::Crashed) {
+            st.crash_report
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .map(|r| crate::redact::redact(r).into_owned())
+                .unwrap_or_else(|| "companion reported crash".into())
+        } else {
+            "nonzero exit".into()
+        };
         let note = match outcome {
             SessionOutcome::Clean if quarantine => Some("session ended normally but started from an unverified crash save".to_string()),
             SessionOutcome::Clean => None,
-            SessionOutcome::Crashed => Some(format!("the game crashed ({}); kept apart from the last known-good snapshot", if artifacts.is_empty() { "nonzero exit".into() } else { artifacts.join(", ") })),
+            SessionOutcome::Crashed => Some(format!("the game crashed ({crash_why}); kept apart from the last known-good snapshot")),
             SessionOutcome::Interrupted => Some("the game ended without a clean exit signal (killed or power loss?); kept apart from the last known-good snapshot".to_string()),
+        };
+        let _ckpt_guard = {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match crate::lock::InstanceLock::try_acquire_kind(
+                    &self.locks_dir(),
+                    inst.id,
+                    "checkpoint",
+                    "end-session",
+                ) {
+                    Ok(g) => break Some(g),
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(_) => break None,
+                }
+            }
         };
         let rep = self.snapshot_locked(
             &inst,
@@ -271,6 +376,16 @@ impl Engine {
                 Err(e) => upload_error = Some(e.to_string()),
             }
         }
+        if snap.is_none()
+            && crate::graph::Graph::load(&self.db, inst.id)
+                .map(|g| g.unpublished_in_order().is_empty())
+                .unwrap_or(false)
+        {
+            let _ = self.clear_session_checkpoint_indexes(inst.id);
+        }
+        self.reset_session_sidecars(&inst);
+        self.clear_companion_session_meta(inst.id);
+        self.write_companion_status_idle(inst.id);
         Ok(EndReport {
             outcome,
             snapshot: snap,
@@ -400,15 +515,18 @@ impl Engine {
             let patterns = launcher.game_process_patterns(&inst.root);
             let mgr = SessionMgr { db: &self.db };
             for s in mgr.stale_open_sessions(&inst, &patterns, explicit)? {
-                rep.interrupted_sessions.push(s.id);
                 match self.end_session(s.id, ExitInfo { exit_code: None, clean_signal: false }, false, ctx) {
-                    Ok(_) => {}
-                    Err(e) => self.db.event(
-                        Some(inst.id),
-                        "warn",
-                        "stale_session",
-                        &format!("could not close an abandoned session: {e}"),
-                    ),
+                    Ok(r) if r.outcome == SessionOutcome::Clean => {}
+                    Ok(_) => rep.interrupted_sessions.push(s.id),
+                    Err(e) => {
+                        rep.interrupted_sessions.push(s.id);
+                        self.db.event(
+                            Some(inst.id),
+                            "warn",
+                            "stale_session",
+                            &format!("could not close an abandoned session: {e}"),
+                        );
+                    }
                 }
             }
         }

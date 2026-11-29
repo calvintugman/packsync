@@ -192,4 +192,7 @@ impl Storage for MeteredStorage {
     fn quota(&self, ctx: &OpCtx) -> StorageResult<Option<Quota>> {
         self.inner.quota(ctx)
     }
+    fn hint_plain_size(&self, key: &str, plain_size: u64) {
+        self.inner.hint_plain_size(key, plain_size);
+    }
 }

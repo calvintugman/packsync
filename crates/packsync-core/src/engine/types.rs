@@ -14,6 +14,17 @@ use crate::restore::PlanIssue;
 use crate::scan::{ExcludedSummary, ScanIssue};
 use crate::snapshot::SnapshotStats;
 
+/// Outcome of a lightweight background HEAD poll on CAS-capable storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundHeadPoll {
+    /// Remote HEAD matches this computer's base snapshot and has no unresolved forks.
+    Unchanged,
+    /// Remote HEAD explicitly points to a different snapshot or carries unresolved forks.
+    Moved,
+    /// Cannot determine from a single HEAD read (e.g. non-CAS storage, no HEAD object yet, or non-OK state).
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnableRequest {
     pub root: PathBuf,

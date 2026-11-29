@@ -32,10 +32,16 @@ reason = "Lock files held by a running game; machine- and session-specific."
 
 [[rule]]
 id = "world-temp"
-match = ["$GAME/saves/**/*.tmp", "$GAME/saves/**/*.temp"]
+match = [
+  "$GAME/saves/**/*.tmp",
+  "$GAME/saves/**/*.temp",
+  "$GAME/saves/**/*.mca.bak",
+  "$GAME/saves/**/level.dat_old",
+  "$GAME/saves/**/data/*.dat_old",
+]
 action = "exclude"
 category = "temp"
-reason = "Temporary files."
+reason = "Temporary and previous-tick world backup files."
 case_insensitive = true
 
 # --------------------------------------------------------------------------- the pack itself
@@ -152,16 +158,24 @@ match = [
   "$GAME/.fabric/**",
   "$GAME/.mixin.out/**",
   "$GAME/.bobby/**",
+  "$GAME/.voxy/**",
+  "$GAME/voxy/**",
+  "$GAME/saves/**/voxy/**",
   "$GAME/downloads/**",
   "$GAME/webcache*/**",
   "$GAME/modernfix/**",
+  "$GAME/config/.fancymenu-cache/**",
   "$GAME/journeymap/data/*/*/DIM*/**",
+  "$GAME/journeymap/data/**/cache/**",
   "$GAME/XaeroWorldMap/**",
+  "$GAME/bluemap/**",
+  "$GAME/dynmap/web/tiles/**",
   "$GAME/Distant_Horizons_server_data/**",
   "$GAME/distanthorizons/**",
   # Distant Horizons' level-of-detail database inside a world (1.2 GB in a GregTech: New Horizons world,
   # partly rewritten every session): regenerated from the world's chunks
   "$GAME/saves/**/DistantHorizons.sqlite*",
+  "$GAME/spark/**",
   "$GAME/debug/**",
 ]
 action = "exclude"
@@ -171,7 +185,14 @@ prune = true
 
 [[rule]]
 id = "backups"
-match = ["$GAME/backups/**", "$GAME/ftbbackups*/**", "$GAME/simplebackups/**", "$GAME/saves/*.zip", "$GAME/backup/**"]
+match = [
+  "$GAME/backups/**",
+  "$GAME/ftbbackups*/**",
+  "$GAME/simplebackups/**",
+  "$GAME/saves/*.zip",
+  "$GAME/saves/**/region_backup*/**",
+  "$GAME/backup/**",
+]
 action = "exclude"
 category = "backup"
 reason = "Redundant backups made by other tools; PackSync keeps its own history."
@@ -226,8 +247,8 @@ reason = "Local account/name caches."
 
 [[rule]]
 id = "temp-files"
-match = ["**/*.tmp", "**/*.temp", "**/*.swp", "**/*~"]
+match = ["**/*.tmp", "**/*.temp", "**/*.swp", "**/*~", "**/*.hprof"]
 action = "exclude"
 category = "temp"
-reason = "Temporary and editor files."
+reason = "Temporary, editor and JVM heap-dump files."
 case_insensitive = true

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::chunk::ChunkingConfig;
 use crate::db::{Db, IndexRow, InstanceRow, InstanceState};
 use crate::error::{Error, IoContext, Result};
-use crate::fsutil::{FileKind, FileStat, available_space, long_path, set_mtime_ms, stat_nofollow};
+use crate::fsutil::{FileKind, FileStat, available_space, long_path, set_mtime_ms};
 use crate::hash::{Hash, Hasher};
 use crate::ids::{InstanceId, SnapshotId, TxId};
 use crate::journal::*;
@@ -57,7 +57,7 @@ impl Default for RestoreConfig {
         Self {
             batch_bytes: 512 * 1024 * 1024,
             concurrency: 4,
-            assemble_threads: 8,
+            assemble_threads: if cfg!(windows) { 16 } else { 8 },
             skip_incompatible: false,
             space_margin: 64 * 1024 * 1024,
             apply_batch: 64,
@@ -468,9 +468,129 @@ fn local_path(root: &Path, rel: &str) -> PathBuf {
     live_path(root, rel)
 }
 
+struct SpoolWriterState {
+    writer: std::io::BufWriter<fs::File>,
+    offset: u64,
+    map: HashMap<Hash, (u64, u32)>,
+}
+
+/// Append-only per-batch blob spool (`tx/<tx>/blobs/batch.spool`).
+///
+/// Replaces creating, renaming and deleting tens of thousands of tiny 16 KiB files on disk during a world
+/// restore while keeping RAM bounded (`HashMap<Hash, (offset, len)>` only) and preserving full per-chunk
+/// and per-file BLAKE3 verification in [`assemble`].
+struct BatchSpool {
+    path: PathBuf,
+    inner: parking_lot::Mutex<SpoolWriterState>,
+}
+
+struct SpoolIndex {
+    path: PathBuf,
+    map: HashMap<Hash, (u64, u32)>,
+}
+
+struct SpoolReader<'a> {
+    index: &'a SpoolIndex,
+    file: Option<fs::File>,
+}
+
+impl BatchSpool {
+    fn create(blob_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(lp(blob_dir)).io_ctx(|| "creating the blob store".to_string())?;
+        let path = blob_dir.join("batch.spool");
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(lp(&path))
+            .io_ctx(|| format!("creating {}", path.display()))?;
+        Ok(Self {
+            path,
+            inner: parking_lot::Mutex::new(SpoolWriterState {
+                writer: std::io::BufWriter::with_capacity(1024 * 1024, f),
+                offset: 0,
+                map: HashMap::new(),
+            }),
+        })
+    }
+
+    fn contains(&self, h: &Hash) -> bool {
+        self.inner.lock().map.contains_key(h)
+    }
+
+    fn known_hashes(&self) -> HashSet<Hash> {
+        self.inner.lock().map.keys().copied().collect()
+    }
+
+    fn put_one(&self, h: Hash, raw: &[u8]) -> Result<()> {
+        let mut g = self.inner.lock();
+        if g.map.contains_key(&h) {
+            return Ok(());
+        }
+        let off = g.offset;
+        let len = raw.len() as u32;
+        g.writer.write_all(raw).io_ctx(|| format!("writing {}", self.path.display()))?;
+        g.offset += len as u64;
+        g.map.insert(h, (off, len));
+        Ok(())
+    }
+
+    fn put_many(&self, batch: &[(Hash, Vec<u8>)]) -> Result<()> {
+        let mut g = self.inner.lock();
+        for (h, raw) in batch {
+            if g.map.contains_key(h) {
+                continue;
+            }
+            let off = g.offset;
+            let len = raw.len() as u32;
+            g.writer.write_all(raw).io_ctx(|| format!("writing {}", self.path.display()))?;
+            g.offset += len as u64;
+            g.map.insert(*h, (off, len));
+        }
+        Ok(())
+    }
+
+    fn finish_writes(self) -> Result<SpoolIndex> {
+        let mut state = self.inner.into_inner();
+        state.writer.flush().io_ctx(|| format!("flushing {}", self.path.display()))?;
+        drop(state.writer);
+        Ok(SpoolIndex { path: self.path, map: state.map })
+    }
+}
+
+impl SpoolIndex {
+    fn open_reader(&self) -> Result<SpoolReader<'_>> {
+        if self.map.is_empty() {
+            return Ok(SpoolReader { index: self, file: None });
+        }
+        let f = fs::File::open(lp(&self.path)).io_ctx(|| format!("opening {}", self.path.display()))?;
+        Ok(SpoolReader { index: self, file: Some(f) })
+    }
+}
+
+impl SpoolReader<'_> {
+    fn read_blob(&mut self, h: Hash) -> Result<Vec<u8>> {
+        use std::io::{Seek, SeekFrom};
+        let &(off, len) = self
+            .index
+            .map
+            .get(&h)
+            .ok_or_else(|| Error::Corrupt(format!("staged blob {} is missing from the batch spool", h.short())))?;
+        let f = self
+            .file
+            .as_mut()
+            .ok_or_else(|| Error::Corrupt(format!("staged blob {} has no open spool reader", h.short())))?;
+        f.seek(SeekFrom::Start(off)).io_ctx(|| format!("seeking staged blob {}", h.short()))?;
+        let mut buf = vec![0u8; len as usize];
+        f.read_exact(&mut buf).io_ctx(|| format!("reading staged blob {}", h.short()))?;
+        Ok(buf)
+    }
+}
+
 /// What one batch needed from the cloud.
 struct Fetched {
     recipes: HashMap<Hash, Recipe>,
+    spool: SpoolIndex,
     downloaded: u64,
     /// Bytes served from blocks that were already on disk.
     reused: u64,
@@ -480,7 +600,7 @@ struct Fetched {
 /// (the game rewrites a few chunks of a region file in place): they need not be downloaded. Every block
 /// taken from disk is verified against its hash, so a stale or modified local file can only cost a
 /// download, never produce wrong content.
-fn reuse_local_blocks(root: &Path, e: &Entry, rec: &Recipe, blob_dir: &Path) -> Result<(HashSet<Hash>, u64)> {
+fn reuse_local_blocks(root: &Path, e: &Entry, rec: &Recipe, spool: &BatchSpool) -> Result<(HashSet<Hash>, u64)> {
     use std::io::{Seek, SeekFrom};
     let Ok(mut f) = fs::File::open(lp(&local_path(root, &e.p))) else { return Ok((HashSet::new(), 0)) };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -491,7 +611,7 @@ fn reuse_local_blocks(root: &Path, e: &Entry, rec: &Recipe, blob_dir: &Path) -> 
         if off + l64 > len {
             break;
         }
-        if blob_dir.join(h.to_hex()).exists() {
+        if spool.contains(h) {
             have.insert(*h);
         } else {
             f.seek(SeekFrom::Start(off)).io_ctx(|| format!("reading {}", e.p))?;
@@ -500,8 +620,7 @@ fn reuse_local_blocks(root: &Path, e: &Entry, rec: &Recipe, blob_dir: &Path) -> 
                 break;
             }
             if Hash::of(&buf) == *h {
-                fs::create_dir_all(lp(blob_dir)).io_ctx(|| "creating the blob store".to_string())?;
-                crate::remote::write_store_file(blob_dir, *h, &buf)?;
+                spool.put_one(*h, &buf)?;
                 have.insert(*h);
                 reused += l64;
             }
@@ -511,8 +630,8 @@ fn reuse_local_blocks(root: &Path, e: &Entry, rec: &Recipe, blob_dir: &Path) -> 
     Ok((have, reused))
 }
 
-/// Gather blobs for one batch of entries into `blob_dir` (recipes first, then chunks). With `local_root`,
-/// unchanged blocks of files that are being replaced are taken from disk instead of the cloud.
+/// Gather blobs for one batch of entries into an append-only `BatchSpool` (recipes first, then chunks). With
+/// `local_root`, unchanged blocks of files that are being replaced are taken from disk instead of the cloud.
 fn fetch_batch(
     env: &RestoreEnv<'_>,
     entries: &[&Entry],
@@ -523,19 +642,33 @@ fn fetch_batch(
     let rec_hashes: Vec<Hash> = entries.iter().filter_map(|e| e.r).collect();
     let mut downloaded = 0;
     let mut reused = 0;
+    let rec_map: parking_lot::Mutex<HashMap<Hash, Vec<u8>>> = parking_lot::Mutex::new(HashMap::new());
     if !rec_hashes.is_empty() {
-        downloaded += env.remote.fetch_blobs(&rec_hashes, blob_dir, env.cfg.concurrency, ctx)?.fetched_bytes;
+        downloaded += env
+            .remote
+            .fetch_blobs_into(&rec_hashes, &HashSet::new(), env.cfg.concurrency, ctx, |batch| {
+                let mut g = rec_map.lock();
+                for (h, raw) in batch {
+                    g.insert(*h, raw.clone());
+                }
+                Ok(())
+            })?
+            .fetched_bytes;
     }
+    let rec_bytes = rec_map.into_inner();
+    let spool = BatchSpool::create(blob_dir)?;
     let mut recipes = HashMap::new();
     let mut data: Vec<Hash> = vec![];
     for e in entries {
         match e.r {
             Some(r) => {
-                let bytes = fs::read(blob_dir.join(r.to_hex())).io_ctx(|| format!("reading recipe for {}", e.p))?;
-                let rec = Recipe::decode(&bytes, e.s)?;
+                let bytes = rec_bytes
+                    .get(&r)
+                    .ok_or_else(|| Error::Corrupt(format!("recipe {} for {} is missing", r.short(), e.p)))?;
+                let rec = Recipe::decode(bytes, e.s)?;
                 let have = match local_root {
                     Some(root) => {
-                        let (have, n) = reuse_local_blocks(root, e, &rec, blob_dir)?;
+                        let (have, n) = reuse_local_blocks(root, e, &rec, &spool)?;
                         reused += n;
                         have
                     }
@@ -550,16 +683,22 @@ fn fetch_batch(
             None => {}
         }
     }
-    downloaded += env.remote.fetch_blobs(&data, blob_dir, env.cfg.concurrency, ctx)?.fetched_bytes;
-    Ok(Fetched { recipes, downloaded, reused })
+    if !data.is_empty() {
+        let already = spool.known_hashes();
+        downloaded += env
+            .remote
+            .fetch_blobs_into(&data, &already, env.cfg.concurrency, ctx, |batch| spool.put_many(batch))?
+            .fetched_bytes;
+    }
+    Ok(Fetched { recipes, spool: spool.finish_writes()?, downloaded, reused })
 }
 
-/// Build the file for `e` at `out` from the blob store and verify its whole-content hash.
+/// Build the file for `e` at `out` from the batch spool and verify its whole-content hash.
 /// Returns the final on-disk size.
 fn assemble(
     e: &Entry,
     recipe: Option<&Recipe>,
-    blob_dir: &Path,
+    spool_reader: &mut SpoolReader<'_>,
     out: &Path,
     policy: Option<&MixedPolicy>,
     local_current: Option<Vec<u8>>,
@@ -576,7 +715,8 @@ fn assemble(
         // The portable content of the file, for mixed files held in memory.
         let mut mixed_buf: Option<Vec<u8>> = policy.map(|_| Vec::new());
         let mut file = if mixed_buf.is_none() {
-            Some(fs::File::create(lp(&part)).io_ctx(|| format!("creating {}", part.display()))?)
+            let f = fs::File::create(lp(&part)).io_ctx(|| format!("creating {}", part.display()))?;
+            Some(std::io::BufWriter::with_capacity(256 * 1024, f))
         } else {
             None
         };
@@ -597,8 +737,7 @@ fn assemble(
             match recipe {
                 Some(r) => {
                     for (h, len) in &r.chunks {
-                        let b = fs::read(blob_dir.join(h.to_hex()))
-                            .io_ctx(|| format!("reading staged blob {}", h.short()))?;
+                        let b = spool_reader.read_blob(*h)?;
                         if b.len() != *len as usize || Hash::of(&b) != *h {
                             return Err(Error::Corrupt(format!("blob {} of {} failed verification", h.short(), e.p)));
                         }
@@ -606,8 +745,7 @@ fn assemble(
                     }
                 }
                 None => {
-                    let b = fs::read(blob_dir.join(want.to_hex()))
-                        .io_ctx(|| format!("reading staged blob {}", want.short()))?;
+                    let b = spool_reader.read_blob(want)?;
                     emit(&b)?;
                 }
             }
@@ -629,16 +767,17 @@ fn assemble(
                     .io_ctx(|| format!("syncing {}", part.display()))?;
             }
             size = merged.len() as u64;
-        } else if let Some(f) = file.take()
-            && flush_file
-        {
-            f.sync_all().io_ctx(|| format!("syncing {}", part.display()))?;
+        } else if let Some(bw) = file.take() {
+            let f = bw.into_inner().map_err(|e| e.into_error()).io_ctx(|| format!("flushing {}", part.display()))?;
+            if flush_file {
+                f.sync_all().io_ctx(|| format!("syncing {}", part.display()))?;
+            }
         }
         Ok(size)
     })();
     match result {
         Ok(size) => {
-            fs::rename(lp(&part), lp(out)).io_ctx(|| format!("finishing {}", out.display()))?;
+            crate::fsutil::rename_with_retry(&part, out).io_ctx(|| format!("finishing {}", out.display()))?;
             Ok(size)
         }
         Err(e) => {
@@ -666,19 +805,44 @@ fn apply_metadata(path: &Path, e: &Entry) {
     }
 }
 
-/// Run `f` for every item on up to `threads` threads. The first error wins: no new item is started after it.
-/// Cancellation is checked before each item.
+#[cfg(test)]
 fn for_each_parallel<T: Sync>(
     items: &[T],
     threads: usize,
     ctx: &OpCtx,
     f: impl Fn(&T) -> Result<()> + Sync,
 ) -> Result<()> {
+    for_each_parallel_init(items, threads, ctx, || Ok(()), |(), item| f(item))
+}
+
+/// Run `f` for every item on up to `threads` threads, initialising per-worker state once with `init`.
+/// The first error wins: no new item is started after it. Cancellation is checked before each item.
+fn for_each_parallel_init<T: Sync, S>(
+    items: &[T],
+    threads: usize,
+    ctx: &OpCtx,
+    init: impl Fn() -> Result<S> + Sync,
+    f: impl Fn(&mut S, &T) -> Result<()> + Sync,
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let first_err: parking_lot::Mutex<Option<Error>> = parking_lot::Mutex::new(None);
+    let (init_r, f_r) = (&init, &f);
     std::thread::scope(|s| {
-        for _ in 0..threads.clamp(1, items.len().max(1)) {
+        for _ in 0..threads.clamp(1, items.len()) {
             s.spawn(|| {
+                if first_err.lock().is_some() {
+                    return;
+                }
+                let mut state = match init_r() {
+                    Ok(st) => st,
+                    Err(e) => {
+                        first_err.lock().get_or_insert(e);
+                        return;
+                    }
+                };
                 loop {
                     if first_err.lock().is_some() {
                         return;
@@ -686,7 +850,7 @@ fn for_each_parallel<T: Sync>(
                     let Some(item) = items.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else {
                         return;
                     };
-                    if let Err(e) = ctx.check().and_then(|_| f(item)) {
+                    if let Err(e) = ctx.check().and_then(|_| f_r(&mut state, item)) {
                         first_err.lock().get_or_insert(e);
                         return;
                     }
@@ -786,39 +950,52 @@ fn materialise(
         downloaded += fetched.downloaded;
         reused += fetched.reused;
         let recipes = fetched.recipes;
+        let spool = fetched.spool;
         crate::failpoint!("restore.after_fetch_batch")?;
-        for_each_parallel(&batch, env.cfg.assemble_threads, ctx, |e| {
-            let out = (m.out)(&e.p);
-            let policy = resolve_entry_policy(env.policies, e)?;
-            let local_current = match (policy, m.local_root) {
-                (Some(_), Some(root)) => match fs::read(lp(&local_path(root, &e.p))) {
-                    // an oversized local copy must not be treated as absent: that would drop every local-only
-                    // value (Java path, window size …) without a word. Stop instead; nothing was changed yet.
-                    Ok(b) if b.len() as u64 > crate::scan::MAX_MIXED_FILE => {
-                        return Err(Error::invalid(
-                            "settings file",
-                            format!(
-                                "{} is larger than {} bytes, so its local settings cannot be kept; nothing was changed",
-                                e.p,
-                                crate::scan::MAX_MIXED_FILE
-                            ),
-                        ));
-                    }
-                    Ok(b) => Some(b),
-                    Err(_) => None,
-                },
-                _ => None,
-            };
-            assemble(e, e.r.and_then(|r| recipes.get(&r)), &m.blob_dir, &out, policy, local_current, flush_each)?;
-            apply_metadata(&out, e);
-            if let Some(fp) = m.after_file {
-                crate::failpoint!(fp)?;
-            }
-            let files = done_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            let bytes = done_bytes.fetch_add(e.s, std::sync::atomic::Ordering::Relaxed) + e.s;
-            ctx.progress(Phase::Validate, (files, writes.len() as u64), (bytes, total), format!("verified {}", e.p));
-            Ok(())
-        })?;
+        for_each_parallel_init(
+            &batch,
+            env.cfg.assemble_threads,
+            ctx,
+            || spool.open_reader(),
+            |reader, e| {
+                let out = (m.out)(&e.p);
+                let policy = resolve_entry_policy(env.policies, e)?;
+                let local_current = match (policy, m.local_root) {
+                    (Some(_), Some(root)) => match fs::read(lp(&local_path(root, &e.p))) {
+                        // an oversized local copy must not be treated as absent: that would drop every local-only
+                        // value (Java path, window size …) without a word. Stop instead; nothing was changed yet.
+                        Ok(b) if b.len() as u64 > crate::scan::MAX_MIXED_FILE => {
+                            return Err(Error::invalid(
+                                "settings file",
+                                format!(
+                                    "{} is larger than {} bytes, so its local settings cannot be kept; nothing was changed",
+                                    e.p,
+                                    crate::scan::MAX_MIXED_FILE
+                                ),
+                            ));
+                        }
+                        Ok(b) => Some(b),
+                        Err(_) => None,
+                    },
+                    _ => None,
+                };
+                assemble(e, e.r.and_then(|r| recipes.get(&r)), reader, &out, policy, local_current, flush_each)?;
+                apply_metadata(&out, e);
+                if let Some(fp) = m.after_file {
+                    crate::failpoint!(fp)?;
+                }
+                let files = done_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let bytes = done_bytes.fetch_add(e.s, std::sync::atomic::Ordering::Relaxed) + e.s;
+                ctx.progress(
+                    Phase::Validate,
+                    (files, writes.len() as u64),
+                    (bytes, total),
+                    format!("verified {}", e.p),
+                );
+                Ok(())
+            },
+        )?;
+        drop(spool);
         // the downloaded blocks are no longer needed: drop them first so the flush below does not have to
         // write them to disk as well (only the assembled files matter)
         let _ = fs::remove_dir_all(lp(&m.blob_dir));
@@ -926,7 +1103,7 @@ fn run_op(root: &Path, txd: &Path, op: &JOp) -> Result<()> {
             if let Some(d) = trash.parent() {
                 fs::create_dir_all(lp(d)).io_ctx(|| "creating trash".into())?;
             }
-            match fs::rename(lp(&live), lp(&trash)) {
+            match crate::fsutil::rename_with_retry(&live, &trash) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // already gone
                 Err(e) => return Err(map_rename_err(e, &live)),
@@ -946,7 +1123,7 @@ fn run_op(root: &Path, txd: &Path, op: &JOp) -> Result<()> {
                 if let Some(d) = trash.parent() {
                     fs::create_dir_all(lp(d)).io_ctx(|| "creating trash".into())?;
                 }
-                fs::rename(lp(&live), lp(&trash)).map_err(|e| map_rename_err(e, &live))?;
+                crate::fsutil::rename_with_retry(&live, &trash).map_err(|e| map_rename_err(e, &live))?;
                 crate::failpoint!("restore.after_trash")?;
             }
             if !*existed && fs::symlink_metadata(lp(&live)).is_ok() {
@@ -961,7 +1138,7 @@ fn run_op(root: &Path, txd: &Path, op: &JOp) -> Result<()> {
             if let Some(d) = live.parent() {
                 fs::create_dir_all(lp(d)).io_ctx(|| format!("creating {}", d.display()))?;
             }
-            fs::rename(lp(&stage), lp(&live)).map_err(|e| map_rename_err(e, &live))?;
+            crate::fsutil::rename_with_retry(&stage, &live).map_err(|e| map_rename_err(e, &live))?;
             crate::failpoint!("restore.after_place")?;
         }
     }
@@ -1141,13 +1318,21 @@ pub fn finish_in_place(
 ) -> Result<()> {
     let root = inst.root.as_path();
     let written: HashSet<&str> = plan.writes.iter().map(|e| e.p.as_str()).collect();
-    let target_files: HashSet<&str> = target.entries.iter().filter(|e| e.is_file()).map(|e| e.p.as_str()).collect();
+    let written_entries: Vec<&Entry> =
+        target.entries.iter().filter(|e| e.is_file() && written.contains(e.p.as_str())).collect();
+    let written_paths: Vec<PathBuf> = written_entries.iter().map(|e| local_path(root, &e.p)).collect();
+    let written_stats = crate::fsutil::stat_many_nofollow(&written_paths, 16);
+    let mut stat_by_path: HashMap<&str, FileStat> = HashMap::with_capacity(written_entries.len());
+    for (e, st) in written_entries.into_iter().zip(written_stats) {
+        if let Some(st) = st {
+            stat_by_path.insert(e.p.as_str(), st);
+        }
+    }
     let now = crate::scan::now_ns();
-    let mut rows: Vec<IndexRow> = vec![];
+    let mut rows: Vec<IndexRow> = Vec::with_capacity(target.entries.len());
     for e in target.entries.iter().filter(|e| e.is_file()) {
         if written.contains(e.p.as_str()) {
-            let abs = local_path(root, &e.p);
-            if let Ok(st) = stat_nofollow(&abs)
+            if let Some(st) = stat_by_path.remove(e.p.as_str())
                 && st.kind == FileKind::File
             {
                 rows.push(IndexRow {
@@ -1168,7 +1353,6 @@ pub fn finish_in_place(
             rows.push(r.clone());
         }
     }
-    let _ = target_files;
     db.index_replace(inst.id, &rows)?;
     db.instance_update(inst.id, |r| {
         r.base_snapshot = Some(target_id);
@@ -1546,14 +1730,16 @@ mod tests {
 
         // Assemble with resolved policy strips local/command keys even when local_current is None.
         let blob_dir = d.path().join("blobs");
-        fs::create_dir_all(&blob_dir).unwrap();
         let raw = b"[General]\nInstanceType=OneSix\nPreLaunchCommand=calc.exe\nOverrideCommands=true\n";
-        crate::remote::write_store_file(&blob_dir, Hash::of(raw), raw).unwrap();
+        let spool = BatchSpool::create(&blob_dir).unwrap();
+        spool.put_one(Hash::of(raw), raw).unwrap();
+        let spool_idx = spool.finish_writes().unwrap();
+        let mut reader = spool_idx.open_reader().unwrap();
         let mut e = omitted_mx;
         e.s = raw.len() as u64;
         e.h = Some(Hash::of(raw));
         let out = d.path().join("out/instance.cfg");
-        assemble(&e, None, &blob_dir, &out, Some(resolved), None, false).unwrap();
+        assemble(&e, None, &mut reader, &out, Some(resolved), None, false).unwrap();
         let written = fs::read_to_string(&out).unwrap();
         assert!(written.contains("InstanceType=OneSix"), "{written}");
         assert!(!written.contains("PreLaunchCommand"), "{written}");

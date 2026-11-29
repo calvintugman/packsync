@@ -212,6 +212,7 @@ impl Engine {
                 self.derive(&target, before.into_iter().collect(), SnapshotKind::Normal, derive_note, None, None)?;
             self.db.instance_update(id, |r| r.base_snapshot = Some(new_id))?;
         }
+        self.write_companion_status_idle(id);
         ctx.note(Phase::Apply, Level::Info, format!("restored snapshot {}", snapshot.short()));
         Ok(rep)
     }
@@ -318,6 +319,7 @@ impl Engine {
         // The restore wrote every file from verified data: record them in the file index so the first
         // scan on this computer does not read the whole instance again (14.6 s for 5.4 GB).
         self.trust_restored_files(req.instance, &reg.root, &target)?;
+        self.write_companion_status_idle(req.instance);
         Ok(RestoredInstance { instance: req.instance, root: reg.root, snapshot: sid, notes: reg.notes, report })
     }
 
@@ -566,6 +568,7 @@ impl Engine {
             r.state = InstanceState::Ok;
             r.state_detail = None;
         })?;
+        self.write_companion_status_idle(id);
         Ok(n)
     }
 
@@ -606,6 +609,7 @@ impl Engine {
             r.state = InstanceState::Ok;
             r.state_detail = None;
         })?;
+        self.write_companion_status_idle(id);
         Ok(rep)
     }
 }

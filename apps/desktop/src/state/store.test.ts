@@ -334,4 +334,31 @@ describe("AppStore: retrying", () => {
     expect(store.canRetry("job-105")).toBe(true);
     store.stop();
   });
+
+  it("does not bump instance revision or trigger refresh when a read-only job finishes", async () => {
+    const t = baseTransport();
+    t.on("rules.show", () => ({ rules: "sync saves/**" }));
+    t.on("instance.verify_local", () => ({ files_checked: 10, changed: [], missing: [], extra: [] }));
+    t.on("instance.sync", () => ({ snapshot: null, reconcile: { outcome: "up_to_date", head: "a" } }));
+    const { store } = await started(t);
+    const id = store.getState().instances[0]!.id;
+    const revBefore = store.getState().revisions[id] ?? 0;
+    const listsBefore = t.count("instances.list");
+
+    await store.runJob("rules.show", { instance: id });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(store.getState().revisions[id] ?? 0).toBe(revBefore);
+    expect(t.count("instances.list")).toBe(listsBefore);
+
+    // Verification mutates `last_full_verify_ms` / file index and must refresh instance state.
+    await store.runJob("instance.verify_local", { instance: id });
+    await vi.waitFor(() => expect(store.getState().revisions[id]).toBe(revBefore + 1));
+    await vi.waitFor(() => expect(t.count("instances.list")).toBeGreaterThan(listsBefore));
+
+    const listsAfterVerify = t.count("instances.list");
+    await store.runJob("instance.sync", { instance: id });
+    await vi.waitFor(() => expect(store.getState().revisions[id]).toBe(revBefore + 2));
+    await vi.waitFor(() => expect(t.count("instances.list")).toBeGreaterThan(listsAfterVerify));
+    store.stop();
+  });
 });

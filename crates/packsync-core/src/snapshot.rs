@@ -572,7 +572,7 @@ pub fn create(
         // The identical snapshot was staged before (idempotent re-run).
         let _ = fs::remove_dir_all(&tmp_dir);
     } else {
-        fs::rename(&tmp_dir, &final_dir)
+        crate::fsutil::rename_with_retry(&tmp_dir, &final_dir)
             .map_err(|e| Error::io(format!("moving staging into {}", final_dir.display()), e))?;
         crate::fsutil::fsync_dir(&staging_root(state_dir));
     }

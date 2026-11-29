@@ -41,7 +41,7 @@ function Changes({ inst }: { inst: InstanceStatus }) {
           {changes ? "Check again" : "Look for changes"}
         </Button>
       </div>
-      {look.error ? <ErrorNote error={look.error} instanceId={inst.id} /> : null}
+      {look.error ? <ErrorNote error={look.error} instanceId={inst.id} onDismiss={look.reset} /> : null}
       {!changes && !look.busy ? <p className="muted">Nothing has been checked yet. This reads the files, so it can take a moment.</p> : null}
       {changes && total === 0 ? <p>No changes: what is on disk matches the last snapshot.</p> : null}
       {changes && total > 0 ? (
@@ -75,6 +75,8 @@ export function InstanceDetailScreen({ id, tab }: { id: string; tab: string | nu
   const inst = useInstance(id);
   const revision = useRevision(id);
   const jobs = useRunningJobs(id);
+  const playing = jobs.find((j) => j.method === "launch.start");
+  const playPhase = useAppState((s) => (playing ? s.progress[playing.id]?.phase : undefined));
   const [dialog, setDialog] = useState<"conflict" | "crash" | "unknown" | "disable" | "too_large" | null>(null);
   const [tooLargeDetail, setTooLargeDetail] = useState<string | null>(null);
   const openTooLarge = (detail?: string | null) => {
@@ -105,7 +107,14 @@ export function InstanceDetailScreen({ id, tab }: { id: string; tab: string | nu
 
   const info = phaseInfo(inst.phase);
   const busy = jobs.length > 0 || sync.busy || play.busy || snapshot.busy || upload.busy;
-  const playing = jobs.find((j) => j.method === "launch.start");
+  const nonPreemptibleJobs = jobs.filter((j) => j.method !== "instance.reconcile" && j.method !== "launch.start");
+  const playBlocked = nonPreemptibleJobs.length > 0 || sync.busy || snapshot.busy || upload.busy;
+  const playLabel =
+    playPhase === "snapshot"
+      ? "Saving…"
+      : playPhase === "upload" || playPhase === "publish"
+        ? "Uploading…"
+        : "Playing…";
   const activeTab = TABS.some((t) => t.id === tab) ? (tab as string) : "history";
   const lastErrorTooLarge = Boolean(
     inst.last_error &&
@@ -131,10 +140,10 @@ export function InstanceDetailScreen({ id, tab }: { id: string; tab: string | nu
           variant="primary"
           icon="play"
           busy={Boolean(playing) || play.busy}
-          disabled={!canPlay(inst) || (busy && !playing) || inst.phase === "conflict" || inst.phase === "crash_pending"}
+          disabled={!canPlay(inst) || playBlocked || inst.phase === "conflict" || inst.phase === "crash_pending"}
           onClick={() => void play.run()}
         >
-          {playing ? "Playing…" : "Play"}
+          {playing ? playLabel : "Play"}
         </Button>
         <Button icon="refresh" busy={sync.busy} disabled={busy || inst.state === "unavailable"} onClick={() => void sync.run()}>
           Sync now
@@ -161,17 +170,19 @@ export function InstanceDetailScreen({ id, tab }: { id: string; tab: string | nu
           error={sync.error}
           instanceId={id}
           onRetry={() => void sync.run()}
+          onDismiss={sync.reset}
           onSignIn={() => navigate({ name: "settings" })}
           actions={quotaAction(sync.error)}
         />
       ) : null}
       <PlayError error={play.error} play={play} inst={{ id }} extraActions={quotaAction(play.error)} />
-      {snapshot.error ? <ErrorNote error={snapshot.error} instanceId={id} /> : null}
+      {snapshot.error ? <ErrorNote error={snapshot.error} instanceId={id} onDismiss={snapshot.reset} /> : null}
       {upload.error ? (
         <ErrorNote
           error={upload.error}
           instanceId={id}
           onRetry={() => void upload.run()}
+          onDismiss={upload.reset}
           onSignIn={() => navigate({ name: "settings" })}
           actions={quotaAction(upload.error)}
         />

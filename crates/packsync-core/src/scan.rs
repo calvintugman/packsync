@@ -291,7 +291,7 @@ pub fn walk(
     let mut w = WalkCtx { root, rules, ctx, out: WalkResult::default() };
     walk_dir(&mut w, root, "")?;
     let mut out = w.out;
-    complete_stats(root, &mut out.files, opts.threads, ctx)?;
+    complete_stats(root, &mut out.files, index, opts.mode, opts.threads, ctx)?;
     for c in &mut out.files {
         let row = index.get(&c.path);
         c.reason = classify(&c.path, &c.stat, row, opts);
@@ -328,9 +328,17 @@ pub fn walk(
     Ok(out)
 }
 
-/// The rest of each synced file's metadata (Windows: one handle per file), many files side by side.
-fn complete_stats(root: &Path, files: &mut [Candidate], threads: usize, ctx: &OpCtx) -> Result<()> {
-    if !crate::fsutil::COMPLETING_STATS_COSTS || files.is_empty() {
+/// The rest of each synced file's metadata (Windows: one handle per file), only for files whose size
+/// and mtime still match the index (full scans or already-changed files will re-hash anyway).
+fn complete_stats(
+    root: &Path,
+    files: &mut [Candidate],
+    index: &HashMap<String, IndexRow>,
+    mode: ScanMode,
+    threads: usize,
+    ctx: &OpCtx,
+) -> Result<()> {
+    if !crate::fsutil::COMPLETING_STATS_COSTS || files.is_empty() || mode == ScanMode::Full || index.is_empty() {
         return Ok(());
     }
     let per = files.len().div_ceil(threads.clamp(1, 16));
@@ -340,6 +348,11 @@ fn complete_stats(root: &Path, files: &mut [Candidate], threads: usize, ctx: &Op
                 for c in chunk {
                     if ctx.is_cancelled() {
                         return;
+                    }
+                    let maybe_reusable =
+                        index.get(&c.path).is_some_and(|r| r.size == c.stat.size && r.mtime_ns == c.stat.mtime_ns);
+                    if !maybe_reusable {
+                        continue;
                     }
                     let abs = root.join(c.path.replace('/', std::path::MAIN_SEPARATOR_STR));
                     crate::fsutil::complete_stat(&abs, &mut c.stat);
@@ -518,13 +531,32 @@ pub fn hash_candidate(
     cfg: &ChunkingConfig,
     policies: &HashMap<String, MixedPolicy>,
 ) -> Result<Option<HashedFile>> {
+    hash_candidate_with_ctx(root, c, sink, cfg, policies, &OpCtx::detached())
+}
+
+fn hash_candidate_with_ctx(
+    root: &Path,
+    c: &Candidate,
+    sink: &dyn BlobSink,
+    cfg: &ChunkingConfig,
+    policies: &HashMap<String, MixedPolicy>,
+    ctx: &OpCtx,
+) -> Result<Option<HashedFile>> {
     let abs = crate::paths::join_safe(root, &c.path)?;
     let mut last_err = None;
-    for attempt in 0..3u32 {
+    for attempt in 0..5u32 {
+        ctx.check()?;
+        let delay_ms = 50u64.saturating_mul(1u64 << attempt).min(400);
         let hashed_at = now_ns();
         let before = match stat_nofollow(&abs) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None), // deleted while scanning
+            Err(e) if attempt < crate::fsutil::windows_lock_max_attempts(&e) => {
+                last_err =
+                    Some(format!("{} is temporarily locked by another program (attempt {})", c.path, attempt + 1));
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                continue;
+            }
             Err(e) => return Err(Error::io(format!("reading {}", abs.display()), e)),
         };
         if before.kind != FileKind::File {
@@ -540,12 +572,25 @@ pub fn hash_candidate(
                 flushed?;
                 return Ok(None);
             }
+            Err(Error::Io { source, .. }) if attempt < crate::fsutil::windows_lock_max_attempts(&source) => {
+                let _ = flushed;
+                last_err =
+                    Some(format!("{} is temporarily locked by another program (attempt {})", c.path, attempt + 1));
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                continue;
+            }
             Err(e) => return Err(e),
         };
         flushed?;
         let after = match stat_nofollow(&abs) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if attempt < crate::fsutil::windows_lock_max_attempts(&e) => {
+                last_err =
+                    Some(format!("{} is temporarily locked by another program (attempt {})", c.path, attempt + 1));
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                continue;
+            }
             Err(e) => return Err(Error::io(format!("reading {}", abs.display()), e)),
         };
         if stable(&before, &after) && read_bytes == before.size {
@@ -557,8 +602,9 @@ pub fn hash_candidate(
                 hashed_at_ns: hashed_at,
             }));
         }
+        ctx.check()?;
         last_err = Some(format!("{} changed while it was being read (attempt {})", c.path, attempt + 1));
-        std::thread::sleep(Duration::from_millis(40 * (attempt as u64 + 1)));
+        std::thread::sleep(Duration::from_millis(delay_ms));
     }
     Err(Error::GameRunning(last_err.unwrap_or_else(|| format!("{} keeps changing", c.path))))
 }
@@ -571,36 +617,51 @@ fn read_content(
     cfg: &ChunkingConfig,
     policies: &HashMap<String, MixedPolicy>,
 ) -> Result<(ContentInfo, u64)> {
+    stage_file_content(abs, &c.path, before.size, &c.decision, sink, cfg, policies)
+}
+
+/// Read, chunk, hash and offer one file's blobs to `sink` under `inst_rel_path` and `decision`.
+/// Shared by snapshot scanning and zero-trust companion checkpoint pre-uploading.
+pub fn stage_file_content(
+    abs: &Path,
+    inst_rel_path: &str,
+    size: u64,
+    decision: &Decision,
+    sink: &dyn BlobSink,
+    cfg: &ChunkingConfig,
+    policies: &HashMap<String, MixedPolicy>,
+) -> Result<(ContentInfo, u64)> {
     let io_err = |e: std::io::Error| Error::io(format!("reading {}", abs.display()), e);
     // Mixed files: hash the portable projection (a small in-memory blob).
-    if let Some(id) = &c.decision.mixed {
+    if let Some(id) = &decision.mixed {
         let policy = policies
             .get(id)
             .ok_or_else(|| Error::Config(format!("rule refers to unknown mixed-file policy {id:?}")))?;
-        if before.size > MAX_MIXED_FILE {
+        if size > MAX_MIXED_FILE {
             return Err(Error::invalid(
                 "mixed settings file",
-                format!("{} is larger than {MAX_MIXED_FILE} bytes", c.path),
+                format!("{inst_rel_path} is larger than {MAX_MIXED_FILE} bytes"),
             ));
         }
-        let mut raw = Vec::with_capacity(before.size as usize);
+        let mut raw = Vec::with_capacity(size as usize);
         fs::File::open(crate::fsutil::long_path(abs)).map_err(io_err)?.read_to_end(&mut raw).map_err(io_err)?;
         let read = raw.len() as u64;
         let projected = mixed::project(policy, &raw)?;
-        return Ok((single_blob(&projected, &c.path, c, sink)?, read));
+        return Ok((single_blob(&projected, inst_rel_path, decision.compress, sink)?, read));
     }
 
-    let strategy = resolve_strategy(c.decision.strategy, &c.path, before.size, cfg);
+    let strategy = resolve_strategy(decision.strategy, inst_rel_path, size, cfg);
     let file = fs::File::open(crate::fsutil::long_path(abs)).map_err(io_err)?;
+    let reader = std::io::BufReader::with_capacity((size as usize).clamp(16 * 1024, 1024 * 1024), file);
     let mut whole = Hasher::new();
     let mut chunks: Vec<(Hash, u32)> = Vec::new();
     let mut total = 0u64;
-    for ch in chunk_stream(file, strategy) {
+    for ch in chunk_stream(reader, strategy) {
         let ch = ch.map_err(io_err)?;
         whole.update(&ch.data);
         total += ch.data.len() as u64;
         chunks.push((ch.hash, ch.data.len() as u32));
-        sink.offer(ch.hash, &ch.data, KIND_DATA, &c.path, c.decision.compress)?;
+        sink.offer(ch.hash, &ch.data, KIND_DATA, inst_rel_path, decision.compress)?;
     }
     let fh = whole.finalize();
     let info = match chunks.len() {
@@ -610,7 +671,7 @@ fn read_content(
             let recipe = Recipe { chunks };
             let bytes = recipe.encode();
             let rh = Hash::of(&bytes);
-            sink.offer(rh, &bytes, KIND_RECIPE, &c.path, crate::rules::Compress::Auto)?;
+            sink.offer(rh, &bytes, KIND_RECIPE, inst_rel_path, crate::rules::Compress::Auto)?;
             ContentInfo { size: total, hash: fh, recipe: Some(rh), chunks: n as u32 }
         }
     };
@@ -618,12 +679,12 @@ fn read_content(
     Ok((info, total))
 }
 
-fn single_blob(bytes: &[u8], path: &str, c: &Candidate, sink: &dyn BlobSink) -> Result<ContentInfo> {
+fn single_blob(bytes: &[u8], path: &str, compress: crate::rules::Compress, sink: &dyn BlobSink) -> Result<ContentInfo> {
     if bytes.is_empty() {
         return Ok(ContentInfo { size: 0, hash: Hash::of(b""), recipe: None, chunks: 0 });
     }
     let h = Hash::of(bytes);
-    sink.offer(h, bytes, KIND_DATA, path, c.decision.compress)?;
+    sink.offer(h, bytes, KIND_DATA, path, compress)?;
     Ok(ContentInfo { size: bytes.len() as u64, hash: h, recipe: None, chunks: 1 })
 }
 
@@ -660,7 +721,7 @@ pub fn hash_phase(
             .par_iter()
             .map(|c| {
                 ctx.check()?;
-                let r = hash_candidate(root, c, sink, cfg, policies)?;
+                let r = hash_candidate_with_ctx(root, c, sink, cfg, policies, ctx)?;
                 let n = done_files.fetch_add(1, Ordering::Relaxed) + 1;
                 let b = done_bytes.fetch_add(c.stat.size, Ordering::Relaxed) + c.stat.size;
                 let now = (now_ns() / 1_000_000) as u64;

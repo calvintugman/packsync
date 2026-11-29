@@ -137,6 +137,7 @@ impl App {
                 app.engine.db().event(None, "warn", "recovery_failed", &e.to_string());
             }
         }
+        tracing::info!(target: "packsync_app", "PackSync opened");
         Ok(app)
     }
 
@@ -171,6 +172,122 @@ impl App {
                 app.retry_uploads_once();
             }
         });
+    }
+
+    /// Automatic background sync loop for the desktop app: retries pending uploads every
+    /// `upload_every` (and immediately after storage reconnects) and quietly checks HEAD pointers for
+    /// updates from other computers every `sync_every`, fast-forwarding idle clean instances.
+    pub fn start_background_sync(self: &Arc<Self>, upload_every: std::time::Duration, sync_every: std::time::Duration) {
+        let weak = Arc::downgrade(self);
+        let rx = self.bus.subscribe();
+        let _ = std::thread::Builder::new().name("background-sync".into()).spawn(move || {
+            let sleep_step =
+                upload_every.min(std::time::Duration::from_secs(5)).max(std::time::Duration::from_millis(200));
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let Some(app) = weak.upgrade() else { return };
+            app.retry_uploads_once();
+            app.background_sync_once();
+            drop(app);
+            let mut last_upload = std::time::Instant::now();
+            let mut last_sync = std::time::Instant::now();
+            loop {
+                std::thread::sleep(sleep_step);
+                let Some(app) = weak.upgrade() else { return };
+                let mut storage_reconnected = false;
+                for ev in rx.try_iter() {
+                    if matches!(ev, AppEvent::StorageChanged) {
+                        storage_reconnected = true;
+                    }
+                }
+                if storage_reconnected || last_upload.elapsed() >= upload_every {
+                    app.retry_uploads_once();
+                    last_upload = std::time::Instant::now();
+                }
+                if storage_reconnected || last_sync.elapsed() >= sync_every {
+                    app.background_sync_once();
+                    last_sync = std::time::Instant::now();
+                }
+            }
+        });
+    }
+
+    /// Quietly check synced idle instances for remote updates on CAS storage and fast-forward
+    /// seamlessly in the background. Instances with local pending uploads, active sessions, or
+    /// unresolved problems are skipped.
+    pub fn background_sync_once(self: &Arc<Self>) -> Vec<InstanceId> {
+        let mut started = vec![];
+        if !self.engine.has_storage() || !self.engine.supports_head_pointer() {
+            return started;
+        }
+        let busy: std::collections::HashSet<InstanceId> = self
+            .jobs
+            .list()
+            .into_iter()
+            .filter(|j| j.state == crate::events::JobState::Running)
+            .filter_map(|j| j.instance)
+            .collect();
+        let Ok(instances) = self.engine.instances() else { return started };
+        for inst in instances {
+            if !inst.sync_enabled || inst.state != packsync_core::db::InstanceState::Ok || busy.contains(&inst.id) {
+                continue;
+            }
+            if self.engine.db().sessions_open(inst.id).ok().is_some_and(|v| !v.is_empty()) {
+                continue;
+            }
+            if self.engine.is_launch_requested(inst.id) || !self.engine.is_instance_idle(&inst) {
+                continue;
+            }
+            if self.engine.db().publish_blocked(inst.id).ok().flatten().is_some() {
+                continue;
+            }
+            if self.engine.status(inst.id, false, &OpCtx::detached()).ok().is_some_and(|st| st.pending_snapshots > 0) {
+                continue;
+            }
+            match self.engine.poll_remote_head(inst.id, &OpCtx::detached()) {
+                Ok(packsync_core::engine::BackgroundHeadPoll::Moved) => {}
+                Ok(_) | Err(_) => continue,
+            }
+            let (app, id, name) = (self.clone(), inst.id, inst.name.clone());
+            let job = self.jobs.start("instance.reconcile", Some(id), move |ctx| {
+                // Watch for cross-process Prism pre-launch requests (`<id>.launch`) so a CLI hook launch
+                // cancels this background restore within ~150 ms and rolls back cleanly.
+                let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let watch_done = done.clone();
+                let watch_app = app.clone();
+                let cancel = ctx.cancel.clone();
+                let watcher = std::thread::spawn(move || {
+                    while !watch_done.load(std::sync::atomic::Ordering::Relaxed) {
+                        if watch_app.engine.is_launch_requested(id) {
+                            cancel.cancel();
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                });
+                let opts = packsync_core::engine::ReconcileOpts { apply_fast_forward: true, upload_local: false };
+                let r = app.engine.reconcile(id, opts, ctx);
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = watcher.join();
+                match &r {
+                    Ok(packsync_core::engine::ReconcileReport::Conflict(_)) => {
+                        app.bus().notice(
+                            packsync_core::progress::Level::Warn,
+                            format!("{name} changed on both this PC and another computer — choose which version to keep before playing."),
+                        );
+                    }
+                    Ok(packsync_core::engine::ReconcileReport::Offline { .. }) | Err(_) => {
+                        app.engine.clear_polled_head(id);
+                    }
+                    Ok(_) => {}
+                }
+                app.bus().emit(AppEvent::InstanceChanged { instance: id });
+                Ok(serde_json::to_value(r?)?)
+            });
+            if job.is_ok() {
+                started.push(id);
+            }
+        }
+        started
     }
 
     /// One pass of the retry scheduler; returns the instances an upload was started for. Skips instances
@@ -624,6 +741,34 @@ impl App {
         )?;
         self.bus.emit(AppEvent::InstanceChanged { instance: out.instance });
         Ok(out)
+    }
+
+    /// Turn off syncing for `id`, removing installed launcher hooks automatically when safe
+    /// (so stale hooks do not fire on future launches), and keeping all local and cloud files intact.
+    pub fn disable_sync(&self, id: InstanceId) -> Result<()> {
+        if let Ok(plan) = self.hooks_plan_remove(id)
+            && !plan.changes.is_empty()
+        {
+            if plan.blockers.is_empty() {
+                if let Err(e) = self.hooks_apply(id, &plan) {
+                    self.bus.notice(
+                        packsync_core::progress::Level::Warn,
+                        format!("Sync was turned off, but Prism hooks could not be removed automatically ({e})."),
+                    );
+                }
+            } else {
+                self.bus.notice(
+                    packsync_core::progress::Level::Warn,
+                    format!(
+                        "Sync was turned off, but Prism hooks are still installed ({}). Close Prism and remove hooks in Launcher hooks if needed.",
+                        plan.blockers.join("; ")
+                    ),
+                );
+            }
+        }
+        self.engine.disable_sync(id)?;
+        self.bus.emit(AppEvent::InstanceChanged { instance: id });
+        Ok(())
     }
 
     /// Status of every registered instance (local facts only unless `online`).

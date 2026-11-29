@@ -64,12 +64,14 @@ export function Banner({
   children,
   actions,
   role,
+  onDismiss,
 }: {
   tone?: "info" | "warn" | "danger" | "ok";
   title?: ReactNode;
   children?: ReactNode;
   actions?: ReactNode;
   role?: "alert" | "status";
+  onDismiss?: () => void;
 }) {
   const icon: IconName = tone === "ok" ? "check" : tone === "info" ? "info" : "alert";
   return (
@@ -80,6 +82,9 @@ export function Banner({
         {children ? <div>{children}</div> : null}
         {actions ? <div className="banner-actions">{actions}</div> : null}
       </div>
+      {onDismiss ? (
+        <Button variant="ghost" size="sm" icon="x" className="banner-dismiss" aria-label="Dismiss" onClick={onDismiss} />
+      ) : null}
     </div>
   );
 }

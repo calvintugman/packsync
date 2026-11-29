@@ -187,6 +187,7 @@ impl Engine {
             SnapshotResult::Created { id } => id,
             SnapshotResult::Unchanged { base } => base,
         };
+        self.write_companion_status_idle(id);
         Ok(EnableOutcome { instance: id, snapshot: snap, stats: rep.stats, issues: rep.issues })
     }
 
@@ -196,6 +197,9 @@ impl Engine {
         let inst = self.instance(id)?;
         let _lock = self.lock(id, "disable")?;
         let _ = std::fs::remove_file(marker_path(&inst.root));
+        self.remove_companion_dir(&inst);
+        let _ = self.clear_session_checkpoint_indexes(id);
+        self.clear_companion_session_meta(id);
         self.db.instance_remove(id)
     }
 

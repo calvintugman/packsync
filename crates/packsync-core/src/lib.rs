@@ -3,6 +3,7 @@
 pub mod brand;
 pub mod chunk;
 pub mod codec;
+pub mod companion;
 pub mod credentials;
 pub mod db;
 pub mod engine;

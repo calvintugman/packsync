@@ -39,3 +39,6 @@ required-features = ["mock"]
 packsync-core = { workspace = true, features = ["testkit"] }
 packsync-hosted = { path = ".", features = ["mock"] }
 tempfile.workspace = true
+
+[lints]
+workspace = true

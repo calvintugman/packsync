@@ -39,6 +39,9 @@ pub const MAX_INDEX_STORED: u64 = 256 * 1024 * 1024;
 /// history without downloading every manifest).
 pub const HEAD_WINDOW: usize = 50;
 
+/// Result of [`Remote::list_indexes_partitioned`]: `(recognised_indexes, unrecognised_keys)`.
+pub type PartitionedIndexes = (Vec<(Hash, ObjectInfo)>, Vec<String>);
+
 pub fn pack_key(id: Hash) -> String {
     format!("packs/{}.pack", id.to_hex())
 }
@@ -354,18 +357,84 @@ impl Remote {
 
     // ------------------------------------------------------------------ packs & indexes
     pub fn list_packs(&self, ctx: &OpCtx) -> Result<HashMap<Hash, ObjectInfo>> {
+        Ok(self.list_packs_partitioned(ctx)?.0)
+    }
+
+    /// List `packs/` once and separate recognised packs from unrecognised objects.
+    pub fn list_packs_partitioned(&self, ctx: &OpCtx) -> Result<(HashMap<Hash, ObjectInfo>, Vec<String>)> {
         let items = self.call(ctx, "list packs", |_| self.storage.list("packs/", ctx))?;
         let mut out = HashMap::new();
+        let mut unrecognised = vec![];
         for i in items {
             if i.is_dir {
                 continue;
             }
-            let Some(hex) = parse_name(&i.key, "packs/", ".pack") else { continue };
-            if let Ok(h) = Hash::from_hex(hex) {
-                out.entry(h).or_insert(i);
+            match parse_name(&i.key, "packs/", ".pack").and_then(|hex| Hash::from_hex(hex).ok()) {
+                Some(h) => {
+                    out.entry(h).or_insert(i);
+                }
+                None => unrecognised.push(i.key),
             }
         }
-        Ok(out)
+        Ok((out, unrecognised))
+    }
+
+    /// List `index/` once and separate recognised index objects from unrecognised objects.
+    pub fn list_indexes_partitioned(&self, ctx: &OpCtx) -> Result<PartitionedIndexes> {
+        let items = self.call(ctx, "list indexes", |_| self.storage.list("index/", ctx))?;
+        let mut out: Vec<(Hash, ObjectInfo)> = vec![];
+        let mut unrecognised = vec![];
+        for i in items {
+            if i.is_dir {
+                continue;
+            }
+            match parse_name(&i.key, "index/", ".idx").and_then(|hex| Hash::from_hex(hex).ok()) {
+                Some(h) => out.push((h, i)),
+                None => unrecognised.push(i.key),
+            }
+        }
+        out.sort_by_key(|(h, _)| *h);
+        out.dedup_by_key(|(h, _)| *h);
+        Ok((out, unrecognised))
+    }
+
+    /// Look up many packs in the cloud concurrently; results are in the order of `ids`.
+    /// With `concurrency <= 1` lookups stay strictly sequential.
+    pub fn stat_packs(&self, ids: &[Hash], concurrency: usize, ctx: &OpCtx) -> Result<Vec<Option<ObjectInfo>>> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        const MAX_LOOKUPS_IN_FLIGHT: usize = 16;
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let workers = concurrency.clamp(1, MAX_LOOKUPS_IN_FLIGHT).min(ids.len());
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let slots: Vec<parking_lot::Mutex<Option<Result<Option<ObjectInfo>>>>> =
+            ids.iter().map(|_| parking_lot::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    while !failed.load(Ordering::Relaxed) && !ctx.is_cancelled() {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(id) = ids.get(i) else { return };
+                        let r = self.stat_pack(*id, ctx);
+                        if r.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        *slots[i].lock() = Some(r);
+                    }
+                });
+            }
+        });
+        let mut results: Vec<Option<Result<Option<ObjectInfo>>>> = slots.into_iter().map(|m| m.into_inner()).collect();
+        if let Some(i) = results.iter().position(|r| matches!(r, Some(Err(_)))) {
+            return Err(results.swap_remove(i).expect("just matched").expect_err("just matched"));
+        }
+        ctx.check()?;
+        results
+            .into_iter()
+            .map(|r| r.ok_or_else(|| Error::other("a pack lookup did not run")).and_then(|r| r))
+            .collect()
     }
 
     /// A pack's own table of contents (its footer), read with two small ranged reads and verified. Packs
@@ -517,36 +586,71 @@ impl Remote {
         }
         let mut superseded: HashSet<Hash> = HashSet::new();
         let ids = self.list_index_ids(ctx)?;
+        let mut unseen: Vec<Hash> = Vec::new();
         for id in ids {
+            if !self.db.index_seen(id)? {
+                unseen.push(id);
+            }
+        }
+        if !unseen.is_empty() {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            let workers = self.storage.capabilities().recommended_concurrency.clamp(2, 8).min(unseen.len());
+            let slots: Vec<parking_lot::Mutex<Option<Result<IndexDoc>>>> =
+                unseen.iter().map(|_| parking_lot::Mutex::new(None)).collect();
+            let next = AtomicUsize::new(0);
+            let aborted = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        while !aborted.load(Ordering::Relaxed) && !ctx.is_cancelled() {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(id) = unseen.get(i) else { return };
+                            let res = self.get_index(*id, ctx);
+                            let non_fatal = matches!(
+                                &res,
+                                Ok(_)
+                                    | Err(Error::Storage(StorageError::NotFound(_))
+                                        | Error::Corrupt(_)
+                                        | Error::Invalid { .. })
+                            );
+                            if !non_fatal {
+                                aborted.store(true, Ordering::Relaxed);
+                            }
+                            *slots[i].lock() = Some(res);
+                        }
+                    });
+                }
+            });
             ctx.check()?;
-            if self.db.index_seen(id)? {
-                continue;
-            }
-            let doc = match self.get_index(id, ctx) {
-                Ok(d) => d,
-                Err(Error::Storage(StorageError::NotFound(_))) => continue, // listed, not readable yet
-                Err(e @ (Error::Corrupt(_) | Error::Invalid { .. })) => {
-                    // A damaged index must not break syncing; its blobs are simply not trusted.
-                    self.db.event(None, "warn", "index_damaged", &format!("ignoring index {}: {e}", id.short()));
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            stats.indexes_fetched += 1;
-            let mut complete = true;
-            for p in &doc.packs {
-                match packs.get(&p.id) {
-                    Some(info) if info.size == p.size => {
-                        stats.blobs_added += self.db.blobs_put(p.id, &p.blobs)?;
+            for (id, slot) in unseen.into_iter().zip(slots) {
+                let doc = match slot.into_inner().unwrap_or_else(|| self.get_index(id, ctx)) {
+                    Ok(d) => d,
+                    Err(Error::Storage(StorageError::NotFound(_))) => continue, // listed, not readable yet
+                    Err(e @ (Error::Corrupt(_) | Error::Invalid { .. })) => {
+                        // A damaged index must not break syncing; its blobs are simply not trusted.
+                        self.db.event(None, "warn", "index_damaged", &format!("ignoring index {}: {e}", id.short()));
+                        continue;
                     }
-                    _ => complete = false,
+                    Err(e) => return Err(e),
+                };
+                stats.indexes_fetched += 1;
+                let mut complete = true;
+                let mut valid_packs: Vec<(Hash, &[BlobEntry])> = Vec::with_capacity(doc.packs.len());
+                for p in &doc.packs {
+                    match packs.get(&p.id) {
+                        Some(info) if info.size == p.size => valid_packs.push((p.id, &p.blobs)),
+                        _ => complete = false,
+                    }
                 }
-            }
-            if complete {
-                self.db.index_mark_seen(id)?;
-                superseded.extend(doc.supersedes.iter().copied());
-            } else {
-                stats.indexes_deferred += 1;
+                if !valid_packs.is_empty() {
+                    stats.blobs_added += self.db.blobs_put_packs(valid_packs)?;
+                }
+                if complete {
+                    self.db.index_mark_seen(id)?;
+                    superseded.extend(doc.supersedes.iter().copied());
+                } else {
+                    stats.indexes_deferred += 1;
+                }
             }
         }
         for s in superseded {
@@ -558,9 +662,14 @@ impl Remote {
     /// Look up, directly, the cached packs a listing did not show ([`IndexSyncStats::unlisted_recent`]) and
     /// forget those that are really gone. Returns how many were gone.
     pub fn confirm_unlisted(&self, stats: &IndexSyncStats, ctx: &OpCtx) -> Result<usize> {
+        if stats.unlisted_recent.is_empty() {
+            return Ok(0);
+        }
+        let conc = self.storage.capabilities().recommended_concurrency.clamp(2, 16);
+        let found = self.stat_packs(&stats.unlisted_recent, conc, ctx)?;
         let mut gone = 0;
-        for p in &stats.unlisted_recent {
-            if self.stat_pack(*p, ctx)?.is_none() {
+        for (p, info) in stats.unlisted_recent.iter().zip(found) {
+            if info.is_none() {
                 self.db.blobs_forget_pack(*p)?;
                 gone += 1;
             }
@@ -593,6 +702,11 @@ impl Remote {
             .blob_lookup(h)?
             .ok_or_else(|| Error::Corrupt(format!("blob {} is not listed in any pack index", h.short())))?;
         let key = pack_key(pack);
+        if let Ok(Some(sz)) = self.db.pack_size(pack)
+            && sz > 0
+        {
+            self.storage.hint_plain_size(&key, sz);
+        }
         let stored = self
             .call(ctx, "read blob", |_| {
                 let r = self.storage.get(&key, Some((e.offset, e.stored_len as u64)), ctx)?;
@@ -606,6 +720,95 @@ impl Remote {
             .map_err(|e| self.missing_pack_is_corruption(pack, e))?;
         ctx.add_down(stored.len() as u64);
         verify_blob(&e, &stored)
+    }
+
+    /// Read many blobs into memory in parallel using pack-grouped, range-coalesced transfers.
+    ///
+    /// Returns per-blob results for integrity/lookup issues (`Corrupt` / `Invalid`), while
+    /// transport/auth/cancellation errors abort the batch early and return `Err(...)`.
+    pub fn read_blobs(
+        &self,
+        wanted: &[Hash],
+        concurrency: usize,
+        ctx: &OpCtx,
+    ) -> Result<HashMap<Hash, Result<Vec<u8>>>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut out: HashMap<Hash, Result<Vec<u8>>> = HashMap::new();
+        if wanted.is_empty() {
+            return Ok(out);
+        }
+        let uniq: HashSet<Hash> = wanted.iter().copied().collect();
+        let mut by_pack: BTreeMap<Hash, Vec<BlobEntry>> = BTreeMap::new();
+        for h in uniq {
+            match self.db.blob_lookup(h)? {
+                Some((pack, e)) => by_pack.entry(pack).or_default().push(e),
+                None => {
+                    out.insert(h, Err(Error::Corrupt(format!("blob {} is not listed in any pack index", h.short()))));
+                }
+            }
+        }
+        if by_pack.is_empty() {
+            return Ok(out);
+        }
+        let packs_sizes = self.db.packs_known()?;
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let job_count = by_pack.len();
+        for j in by_pack {
+            tx.send(j).ok();
+        }
+        drop(tx);
+        let out_m = parking_lot::Mutex::new(out);
+        let fatal_err: parking_lot::Mutex<Option<Error>> = parking_lot::Mutex::new(None);
+        let aborted = AtomicBool::new(false);
+        let (out_r, fatal_r, aborted_r, sizes_r) = (&out_m, &fatal_err, &aborted, &packs_sizes);
+        std::thread::scope(|s| {
+            for _ in 0..concurrency.max(1).min(job_count) {
+                let rx = rx.clone();
+                s.spawn(move || {
+                    while let Ok((pack, mut entries)) = rx.recv() {
+                        if aborted_r.load(Ordering::Relaxed) || ctx.is_cancelled() {
+                            return;
+                        }
+                        entries.sort_by_key(|e| e.offset);
+                        let size = sizes_r.get(&pack).copied();
+                        let mut produced: Vec<(Hash, Vec<u8>)> = Vec::with_capacity(entries.len());
+                        match self.read_pack_blobs(pack, size, &entries, ctx, |h, raw| {
+                            produced.push((h, raw));
+                            Ok(())
+                        }) {
+                            Ok(_) => {
+                                let mut g = out_r.lock();
+                                for (h, raw) in produced {
+                                    g.insert(h, Ok(raw));
+                                }
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.code(),
+                                    crate::error::ErrorCode::CorruptRemote | crate::error::ErrorCode::Invalid
+                                ) =>
+                            {
+                                let msg = e.to_string();
+                                let mut g = out_r.lock();
+                                for e_item in entries {
+                                    g.insert(e_item.hash, Err(Error::Corrupt(msg.clone())));
+                                }
+                            }
+                            Err(e) => {
+                                aborted_r.store(true, Ordering::Relaxed);
+                                fatal_r.lock().get_or_insert(e);
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = fatal_err.into_inner() {
+            return Err(e);
+        }
+        ctx.check()?;
+        Ok(out_m.into_inner())
     }
 
     fn missing_pack_is_corruption(&self, pack: Hash, e: Error) -> Error {
@@ -711,6 +914,117 @@ impl Remote {
         Ok(stats)
     }
 
+    /// Fetch `wanted` blobs (skipping any in `already_have`), grouped by pack with coalesced ranged reads,
+    /// passing bounded batches of verified `(hash, raw_bytes)` to `on_batch` without creating per-blob files.
+    pub fn fetch_blobs_into<F>(
+        &self,
+        wanted: &[Hash],
+        already_have: &HashSet<Hash>,
+        concurrency: usize,
+        ctx: &OpCtx,
+        on_batch: F,
+    ) -> Result<FetchStats>
+    where
+        F: Fn(&[(Hash, Vec<u8>)]) -> Result<()> + Sync,
+    {
+        let mut by_pack: BTreeMap<Hash, Vec<BlobEntry>> = BTreeMap::new();
+        let mut missing = vec![];
+        let mut stats = FetchStats::default();
+        let uniq: HashSet<Hash> = wanted.iter().copied().collect();
+        for h in uniq {
+            if already_have.contains(&h) {
+                stats.reused += 1;
+                continue;
+            }
+            match self.db.blob_lookup(h)? {
+                Some((pack, e)) => by_pack.entry(pack).or_default().push(e),
+                None => missing.push(h),
+            }
+        }
+        if !missing.is_empty() {
+            self.sync_index_cache(ctx)?;
+            let mut still = vec![];
+            for h in missing {
+                match self.db.blob_lookup(h)? {
+                    Some((pack, e)) => by_pack.entry(pack).or_default().push(e),
+                    None => still.push(h),
+                }
+            }
+            if !still.is_empty() {
+                return Err(Error::Corrupt(format!(
+                    "{} blob(s) are not listed in any pack index (first: {}); the snapshot is incomplete",
+                    still.len(),
+                    still[0].short()
+                )));
+            }
+        }
+        if by_pack.is_empty() {
+            return Ok(stats);
+        }
+        let packs_sizes = self.db.packs_known()?;
+        let jobs: Vec<(Hash, Vec<BlobEntry>)> = by_pack.into_iter().collect();
+        let job_count = jobs.len();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for j in jobs {
+            tx.send(j).ok();
+        }
+        drop(tx);
+        let first_err: parking_lot::Mutex<Option<Error>> = parking_lot::Mutex::new(None);
+        let fetched = std::sync::atomic::AtomicU64::new(0);
+        let nblobs = std::sync::atomic::AtomicU64::new(0);
+        let (first_err_r, fetched_r, nblobs_r, sizes_r, on_batch_r) =
+            (&first_err, &fetched, &nblobs, &packs_sizes, &on_batch);
+        std::thread::scope(|s| {
+            for _ in 0..concurrency.max(1).min(job_count) {
+                let rx = rx.clone();
+                s.spawn(move || {
+                    while let Ok((pack, mut entries)) = rx.recv() {
+                        if first_err_r.lock().is_some() || ctx.is_cancelled() {
+                            return;
+                        }
+                        entries.sort_by_key(|e| e.offset);
+                        let size = sizes_r.get(&pack).copied();
+                        let mut chunk_batch: Vec<(Hash, Vec<u8>)> = Vec::with_capacity(entries.len().min(256));
+                        let mut batch_bytes = 0usize;
+                        let res = self.read_pack_blobs(pack, size, &entries, ctx, |h, raw| {
+                            batch_bytes += raw.len();
+                            chunk_batch.push((h, raw));
+                            if batch_bytes >= 4 * 1024 * 1024 {
+                                on_batch_r(&chunk_batch)?;
+                                chunk_batch.clear();
+                                batch_bytes = 0;
+                            }
+                            Ok(())
+                        });
+                        let res = res.and_then(|v| {
+                            if !chunk_batch.is_empty() {
+                                on_batch_r(&chunk_batch)?;
+                            }
+                            Ok(v)
+                        });
+                        match res {
+                            Ok((b, n)) => {
+                                fetched_r.fetch_add(b, std::sync::atomic::Ordering::Relaxed);
+                                nblobs_r.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                first_err_r.lock().get_or_insert(e);
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner() {
+            return Err(e);
+        }
+        ctx.check()?;
+        stats.fetched_blobs = nblobs.load(std::sync::atomic::Ordering::Relaxed);
+        stats.fetched_bytes = fetched.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(stats)
+    }
+
     fn fetch_pack_blobs(
         &self,
         pack: Hash,
@@ -719,6 +1033,23 @@ impl Remote {
         dir: &Path,
         ctx: &OpCtx,
     ) -> Result<(u64, u64)> {
+        self.read_pack_blobs(pack, pack_size, entries, ctx, |h, raw| {
+            write_store_file(dir, h, &raw)?;
+            Ok(())
+        })
+    }
+
+    fn read_pack_blobs<F>(
+        &self,
+        pack: Hash,
+        pack_size: Option<u64>,
+        entries: &[BlobEntry],
+        ctx: &OpCtx,
+        mut on_blob: F,
+    ) -> Result<(u64, u64)>
+    where
+        F: FnMut(Hash, Vec<u8>) -> Result<()>,
+    {
         const GAP: u64 = 64 * 1024;
         const MAX_RANGE: u64 = 16 * 1024 * 1024;
         // Coalesce into ranges of at most MAX_RANGE: every range is read into memory whole, and several
@@ -747,6 +1078,11 @@ impl Remote {
             ranges = coalesce(u64::MAX);
         }
         let key = pack_key(pack);
+        if let Some(sz) = pack_size
+            && sz > 0
+        {
+            self.storage.hint_plain_size(&key, sz);
+        }
         let (mut bytes, mut n) = (0u64, 0u64);
         for (start, end, es) in ranges {
             ctx.check()?;
@@ -778,8 +1114,9 @@ impl Remote {
             })
             .map_err(|e| self.missing_pack_is_corruption(pack, e))?;
             for (h, raw) in produced.drain(..) {
-                write_store_file(dir, h, &raw)?;
-                bytes += raw.len() as u64;
+                let raw_len = raw.len() as u64;
+                on_blob(h, raw)?;
+                bytes += raw_len;
                 n += 1;
             }
         }
@@ -925,7 +1262,8 @@ pub fn write_store_file(dir: &Path, h: Hash, raw: &[u8]) -> Result<PathBuf> {
     let dest = dir.join(h.to_hex());
     let tmp = dir.join(format!(".{}.part", uuid::Uuid::new_v4().simple()));
     std::fs::write(&tmp, raw).map_err(|e| Error::io(format!("writing {}", tmp.display()), e))?;
-    std::fs::rename(&tmp, &dest).map_err(|e| Error::io(format!("renaming into {}", dest.display()), e))?;
+    crate::fsutil::rename_with_retry(&tmp, &dest)
+        .map_err(|e| Error::io(format!("renaming into {}", dest.display()), e))?;
     Ok(dest)
 }
 
@@ -971,9 +1309,14 @@ mod tests {
     }
 
     fn make_pack(dir: &Path, n: u64) -> (crate::pack::FinishedPack, Vec<(Hash, Vec<u8>)>) {
+        make_pack_from(dir, 0, n)
+    }
+
+    fn make_pack_from(dir: &Path, start: u64, n: u64) -> (crate::pack::FinishedPack, Vec<(Hash, Vec<u8>)>) {
+        std::fs::create_dir_all(dir).unwrap();
         let mut w = PackWriter::create(dir, 1 << 20).unwrap();
         let mut blobs = vec![];
-        for i in 0..n {
+        for i in start..start + n {
             let raw: Vec<u8> = (0..3000 + i * 100).map(|x| (x * (i + 3)) as u8).collect();
             let h = Hash::of(&raw);
             let (c, enc) = encode_blob(&raw, Compress::Auto, "x.json", 3);
@@ -1231,5 +1574,29 @@ mod tests {
         let mut a = pack.entries.clone();
         a.sort_by_key(|e| e.offset);
         assert_eq!(local_footer, a);
+    }
+
+    #[test]
+    fn read_blobs_batches_across_packs_and_isolates_missing_pack() {
+        let e = env();
+        let d = tempfile::tempdir().unwrap();
+        let (pack1, blobs1) = make_pack_from(&d.path().join("p1"), 0, 4);
+        let (pack2, blobs2) = make_pack_from(&d.path().join("p2"), 10, 4);
+        assert_ne!(pack1.id, pack2.id);
+        upload(&e, &pack1);
+        upload(&e, &pack2);
+
+        let wanted = vec![blobs1[0].0, blobs1[2].0, blobs2[1].0, Hash::of(b"unlisted")];
+        let got = e.remote.read_blobs(&wanted, 4, &e.ctx).unwrap();
+        assert_eq!(got[&blobs1[0].0].as_ref().unwrap(), &blobs1[0].1);
+        assert_eq!(got[&blobs1[2].0].as_ref().unwrap(), &blobs1[2].1);
+        assert_eq!(got[&blobs2[1].0].as_ref().unwrap(), &blobs2[1].1);
+        assert!(got[&Hash::of(b"unlisted")].is_err());
+
+        // Deleting pack2 leaves pack1 readable while reporting pack2's blob as corrupt without aborting.
+        std::fs::remove_file(e.local.path_for(&pack_key(pack2.id))).unwrap();
+        let got2 = e.remote.read_blobs(&[blobs1[1].0, blobs2[1].0], 4, &e.ctx).unwrap();
+        assert_eq!(got2[&blobs1[1].0].as_ref().unwrap(), &blobs1[1].1);
+        assert!(matches!(got2[&blobs2[1].0], Err(Error::Corrupt(_))));
     }
 }

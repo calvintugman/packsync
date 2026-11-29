@@ -39,10 +39,11 @@ impl Default for ChunkingConfig {
 pub fn resolve_strategy(requested: Strategy, path: &str, size: u64, cfg: &ChunkingConfig) -> Strategy {
     let s = match requested {
         Strategy::Auto => {
-            let lower = path.to_ascii_lowercase();
-            if lower.ends_with(".mca") || lower.ends_with(".mcr") {
+            let file_name = path.rsplit_once('/').map_or(path, |(_, f)| f);
+            let ext = file_name.rsplit_once('.').map(|(_, e)| e);
+            if ext.is_some_and(|e| e.eq_ignore_ascii_case("mca") || e.eq_ignore_ascii_case("mcr")) {
                 Strategy::Fixed(cfg.region_block)
-            } else if size > cfg.cdc_threshold && is_mutable_data(&lower) {
+            } else if size > cfg.cdc_threshold && is_mutable_data(ext) {
                 Strategy::Cdc { min: cfg.cdc.0, avg: cfg.cdc.1, max: cfg.cdc.2 }
             } else {
                 Strategy::Whole
@@ -59,28 +60,31 @@ pub fn resolve_strategy(requested: Strategy, path: &str, size: u64, cfg: &Chunki
 
 /// Large files that are rewritten in place by games/mods (databases, big NBT, map data), as opposed
 /// to archives that are replaced as a whole.
-fn is_mutable_data(lower_path: &str) -> bool {
+fn is_mutable_data(ext: Option<&str>) -> bool {
     const IMMUTABLE: &[&str] = &[
-        ".jar",
-        ".zip",
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".ogg",
-        ".mp3",
-        ".mp4",
-        ".gz",
-        ".zst",
-        ".xz",
-        ".7z",
-        ".rar",
-        ".bz2",
-        ".lz4",
-        ".webp",
-        ".nbt",
-        ".litematic",
+        "jar",
+        "zip",
+        "png",
+        "jpg",
+        "jpeg",
+        "ogg",
+        "mp3",
+        "mp4",
+        "gz",
+        "zst",
+        "xz",
+        "7z",
+        "rar",
+        "bz2",
+        "lz4",
+        "webp",
+        "nbt",
+        "litematic",
     ];
-    !IMMUTABLE.iter().any(|e| lower_path.ends_with(e))
+    let Some(ext) = ext else {
+        return true;
+    };
+    !IMMUTABLE.iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
 #[derive(Debug)]

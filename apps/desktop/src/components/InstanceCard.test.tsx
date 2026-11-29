@@ -81,6 +81,8 @@ describe("InstanceCard", () => {
     await u.click(screen.getByRole("button", { name: "Sync now" }));
     expect(await screen.findByText("Can't reach the cloud")).toBeInTheDocument();
     expect(screen.getByText(/The network is down/)).toBeInTheDocument();
+    await u.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText("Can't reach the cloud")).toBeNull();
   });
 
   it("shows what is waiting to upload, and Upload now bypasses a recorded back-off", async () => {

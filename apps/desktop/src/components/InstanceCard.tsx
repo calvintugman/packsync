@@ -77,6 +77,7 @@ export function PlayError({
       error={error}
       instanceId={inst.id}
       onRetry={() => void play.run()}
+      onDismiss={play.reset}
       actions={
         offline || extraActions ? (
           <>
@@ -189,7 +190,16 @@ export function InstanceCard({ inst }: { inst: InstanceStatus }) {
   );
   const info = phaseInfo(inst.phase);
   const busy = jobs.length > 0 || sync.busy || play.busy || upload.busy || resetSync.busy;
+  const nonPreemptibleJobs = jobs.filter((j) => j.method !== "instance.reconcile" && j.method !== "launch.start");
+  const playBlocked = nonPreemptibleJobs.length > 0 || sync.busy || upload.busy || resetSync.busy;
   const playing = jobs.find((j) => j.method === "launch.start");
+  const playPhase = useAppState((s) => (playing ? s.progress[playing.id]?.phase : undefined));
+  const playLabel =
+    playPhase === "snapshot"
+      ? "Saving…"
+      : playPhase === "upload" || playPhase === "publish"
+        ? "Uploading…"
+        : "Playing…";
   const attention = inst.phase === "conflict" || inst.phase === "crash_pending" || inst.phase === "unavailable";
 
   return (
@@ -286,6 +296,7 @@ export function InstanceCard({ inst }: { inst: InstanceStatus }) {
           error={sync.error}
           instanceId={inst.id}
           onRetry={() => void sync.run()}
+          onDismiss={sync.reset}
           onSignIn={() => navigate({ name: "settings" })}
           actions={errorActions(sync.error)}
         />
@@ -295,6 +306,7 @@ export function InstanceCard({ inst }: { inst: InstanceStatus }) {
           error={upload.error}
           instanceId={inst.id}
           onRetry={() => void upload.run()}
+          onDismiss={upload.reset}
           onSignIn={() => navigate({ name: "settings" })}
           actions={errorActions(upload.error)}
         />
@@ -306,11 +318,11 @@ export function InstanceCard({ inst }: { inst: InstanceStatus }) {
           variant="primary"
           icon="play"
           busy={play.busy || Boolean(playing)}
-          disabled={!canPlay(inst) || (busy && !playing) || inst.phase === "conflict" || inst.phase === "crash_pending"}
+          disabled={!canPlay(inst) || playBlocked || inst.phase === "conflict" || inst.phase === "crash_pending"}
           title={inst.phase === "conflict" ? "Resolve the conflict first" : inst.phase === "crash_pending" ? "Decide about the crash save first" : undefined}
           onClick={() => void play.run()}
         >
-          {playing ? "Playing…" : "Play"}
+          {playing ? playLabel : "Play"}
         </Button>
         <Button icon="refresh" busy={sync.busy} disabled={busy || inst.state === "unavailable"} onClick={() => void sync.run()}>
           Sync now

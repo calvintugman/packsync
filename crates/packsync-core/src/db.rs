@@ -227,6 +227,13 @@ fn blob_hash(b: Vec<u8>) -> rusqlite::Result<Hash> {
         .map_err(|_| rusqlite::Error::InvalidColumnType(0, "hash".into(), rusqlite::types::Type::Blob))
 }
 
+fn blob_hash_ref(v: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<Hash> {
+    let bytes = v.as_blob()?;
+    <[u8; 32]>::try_from(bytes)
+        .map(Hash)
+        .map_err(|_| rusqlite::Error::InvalidColumnType(0, "hash".into(), rusqlite::types::Type::Blob))
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
         if let Some(parent) = path.parent() {
@@ -245,6 +252,8 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -16_000)?;
         let version = conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? as usize;
         if version > MIGRATIONS.len() {
             return Err(Error::Unsupported(format!(
@@ -284,7 +293,10 @@ impl Db {
 
     // ------------------------------------------------------------------ meta
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
-        self.with(|c| Ok(c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).optional()?))
+        self.with(|c| {
+            let mut st = c.prepare_cached("SELECT value FROM meta WHERE key=?1")?;
+            Ok(st.query_row([key], |r| r.get(0)).optional()?)
+        })
     }
     pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
         self.with(|c| {
@@ -504,27 +516,35 @@ impl Db {
     // ------------------------------------------------------------------ file index
     pub fn index_load(&self, id: InstanceId) -> Result<HashMap<String, IndexRow>> {
         self.with(|c| {
-            let mut st = c.prepare(
+            let mut st = c.prepare_cached(
                 "SELECT path,size,mtime_ns,ctime_ns,file_id,hash,recipe,mixed,content_size,hashed_at_ns,verified_at_ns FROM file_index WHERE instance_id=?1",
             )?;
-            let rows = st
-                .query_map([id.to_string()], |r| {
-                    Ok(IndexRow {
-                        path: r.get(0)?,
+            let mut rows = st.query([id.to_string()])?;
+            let mut out = HashMap::new();
+            while let Some(r) = rows.next()? {
+                let path: String = r.get(0)?;
+                let recipe = match r.get_ref(6)? {
+                    rusqlite::types::ValueRef::Null => None,
+                    v => Some(blob_hash_ref(v)?),
+                };
+                out.insert(
+                    path.clone(),
+                    IndexRow {
+                        path,
                         size: r.get::<_, i64>(1)? as u64,
                         mtime_ns: r.get(2)?,
                         ctime_ns: r.get(3)?,
                         file_id: r.get(4)?,
-                        hash: blob_hash(r.get(5)?)?,
-                        recipe: r.get::<_, Option<Vec<u8>>>(6)?.map(blob_hash).transpose()?,
+                        hash: blob_hash_ref(r.get_ref(5)?)?,
+                        recipe,
                         mixed: r.get(7)?,
                         content_size: r.get::<_, i64>(8)? as u64,
                         hashed_at_ns: r.get(9)?,
                         verified_at_ns: r.get(10)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows.into_iter().map(|r| (r.path.clone(), r)).collect())
+                    },
+                );
+            }
+            Ok(out)
         })
     }
 
@@ -533,7 +553,7 @@ impl Db {
         self.tx(|tx| {
             let k = id.to_string();
             tx.execute("DELETE FROM file_index WHERE instance_id=?1", [&k])?;
-            let mut st = tx.prepare(
+            let mut st = tx.prepare_cached(
                 "INSERT INTO file_index(instance_id,path,size,mtime_ns,ctime_ns,file_id,hash,recipe,mixed,content_size,hashed_at_ns,verified_at_ns) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             )?;
             for r in rows {
@@ -544,8 +564,8 @@ impl Db {
                     r.mtime_ns,
                     r.ctime_ns,
                     r.file_id,
-                    r.hash.0.to_vec(),
-                    r.recipe.map(|h| h.0.to_vec()),
+                    &r.hash.0[..],
+                    r.recipe.as_ref().map(|h| &h.0[..]),
                     r.mixed,
                     r.content_size as i64,
                     r.hashed_at_ns,
@@ -578,8 +598,8 @@ impl Db {
                     r.mtime_ns,
                     r.ctime_ns,
                     r.file_id,
-                    r.hash.0.to_vec(),
-                    r.recipe.map(|h| h.0.to_vec()),
+                    &r.hash.0[..],
+                    r.recipe.as_ref().map(|h| &h.0[..]),
                     r.mixed,
                     r.content_size as i64,
                     r.hashed_at_ns,
@@ -741,7 +761,7 @@ impl Db {
                 tx.execute(
                     "INSERT INTO staged_packs(id,snapshot_id,path,size,created_ms) VALUES (?1,?2,?3,?4,?5)
                      ON CONFLICT(snapshot_id, id) DO UPDATE SET path=excluded.path",
-                    params![id.0.to_vec(), r.id.to_hex(), path.to_string_lossy(), *size as i64, now_ms()],
+                    params![&id.0[..], r.id.to_hex(), path.to_string_lossy(), *size as i64, now_ms()],
                 )?;
             }
             if let Some((inst, rows)) = c.index {
@@ -763,7 +783,7 @@ impl Db {
                         rows.iter().collect()
                     }
                 };
-                let mut st = tx.prepare(
+                let mut st = tx.prepare_cached(
                     "INSERT OR REPLACE INTO file_index(instance_id,path,size,mtime_ns,ctime_ns,file_id,hash,recipe,mixed,content_size,hashed_at_ns,verified_at_ns) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 )?;
                 for ix in rows {
@@ -774,8 +794,8 @@ impl Db {
                         ix.mtime_ns,
                         ix.ctime_ns,
                         ix.file_id,
-                        ix.hash.0.to_vec(),
-                        ix.recipe.map(|h| h.0.to_vec()),
+                        &ix.hash.0[..],
+                        ix.recipe.as_ref().map(|h| &h.0[..]),
                         ix.mixed,
                         ix.content_size as i64,
                         ix.hashed_at_ns,
@@ -796,22 +816,30 @@ impl Db {
     // ------------------------------------------------------------------ remote caches
     /// Record where `entries` live (`pack`). Returns how many were not known before.
     pub fn blobs_put(&self, pack: Hash, entries: &[BlobEntry]) -> Result<u64> {
+        self.blobs_put_packs(std::iter::once((pack, entries)))
+    }
+
+    /// Record blob locations for many packs in a single transaction (one disk flush instead of one per pack).
+    pub fn blobs_put_packs<'a>(&self, packs: impl IntoIterator<Item = (Hash, &'a [BlobEntry])>) -> Result<u64> {
         self.tx(|tx| {
             let mut added = 0u64;
-            let mut st = tx.prepare(
+            let mut st = tx.prepare_cached(
                 "INSERT INTO remote_blobs(hash,pack,offset,stored_len,raw_len,codec,kind) VALUES (?1,?2,?3,?4,?5,?6,?7)
                  ON CONFLICT(hash) DO NOTHING",
             )?;
-            for e in entries {
-                added += st.execute(params![
-                    e.hash.0.to_vec(),
-                    pack.0.to_vec(),
-                    e.offset as i64,
-                    e.stored_len,
-                    e.raw_len,
-                    e.codec,
-                    e.kind
-                ])? as u64;
+            for (pack, entries) in packs {
+                let pack_bytes = &pack.0[..];
+                for e in entries {
+                    added += st.execute(params![
+                        &e.hash.0[..],
+                        pack_bytes,
+                        e.offset as i64,
+                        e.stored_len,
+                        e.raw_len,
+                        e.codec,
+                        e.kind
+                    ])? as u64;
+                }
             }
             Ok(added)
         })
@@ -819,12 +847,12 @@ impl Db {
 
     pub fn blob_lookup(&self, h: Hash) -> Result<Option<(Hash, BlobEntry)>> {
         self.with(|c| {
-            Ok(c.query_row(
-                "SELECT pack,offset,stored_len,raw_len,codec,kind FROM remote_blobs WHERE hash=?1",
-                [h.0.to_vec()],
-                |r| {
+            let mut st =
+                c.prepare_cached("SELECT pack,offset,stored_len,raw_len,codec,kind FROM remote_blobs WHERE hash=?1")?;
+            Ok(st
+                .query_row([&h.0[..]], |r| {
                     Ok((
-                        blob_hash(r.get(0)?)?,
+                        blob_hash_ref(r.get_ref(0)?)?,
                         BlobEntry {
                             hash: h,
                             offset: r.get::<_, i64>(1)? as u64,
@@ -834,17 +862,15 @@ impl Db {
                             kind: r.get(5)?,
                         },
                     ))
-                },
-            )
-            .optional()?)
+                })
+                .optional()?)
         })
     }
 
     pub fn blob_known(&self, h: Hash) -> Result<bool> {
         self.with(|c| {
-            Ok(c.query_row("SELECT 1 FROM remote_blobs WHERE hash=?1", [h.0.to_vec()], |_| Ok(()))
-                .optional()?
-                .is_some())
+            let mut st = c.prepare_cached("SELECT 1 FROM remote_blobs WHERE hash=?1")?;
+            Ok(st.query_row([&h.0[..]], |_| Ok(())).optional()?.is_some())
         })
     }
 
@@ -852,22 +878,47 @@ impl Db {
         self.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM remote_blobs", [], |r| r.get::<_, i64>(0))? as u64))
     }
 
+    /// Maximum remote blob entries preloaded into memory for lock-free snapshot deduplication before
+    /// falling back to indexed SQLite lookups (~36 MiB upper bound).
+    pub const MAX_PRELOAD_REMOTE_BLOBS: u64 = 500_000;
+
+    /// Load `(blob_hash -> pack_hash)` for all known remote blobs when within [`Self::MAX_PRELOAD_REMOTE_BLOBS`],
+    /// allowing multi-threaded hashing (`StagingSink` / `CountingSink`) to deduplicate chunks without
+    /// serialising on the SQLite connection mutex.
+    pub fn remote_blob_packs_bounded(&self) -> Result<Option<HashMap<Hash, Hash>>> {
+        self.with(|c| {
+            let count: u64 = c.query_row("SELECT COUNT(*) FROM remote_blobs", [], |r| r.get::<_, i64>(0))? as u64;
+            if count > Self::MAX_PRELOAD_REMOTE_BLOBS {
+                return Ok(None);
+            }
+            let mut map = HashMap::with_capacity(count as usize);
+            let mut st = c.prepare_cached("SELECT hash,pack FROM remote_blobs")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                map.insert(blob_hash_ref(r.get_ref(0)?)?, blob_hash_ref(r.get_ref(1)?)?);
+            }
+            Ok(Some(map))
+        })
+    }
+
     /// `(hash, stored length)` of every blob the cached indexes place in `pack`.
     pub fn pack_blobs(&self, pack: Hash) -> Result<Vec<(Hash, u32)>> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT hash,stored_len FROM remote_blobs WHERE pack=?1")?;
-            let rows = st
-                .query_map([pack.0.to_vec()], |r| Ok((blob_hash(r.get(0)?)?, r.get::<_, i64>(1)? as u32)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
+            let mut st = c.prepare_cached("SELECT hash,stored_len FROM remote_blobs WHERE pack=?1")?;
+            let mut rows = st.query([&pack.0[..]])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((blob_hash_ref(r.get_ref(0)?)?, r.get::<_, i64>(1)? as u32));
+            }
+            Ok(out)
         })
     }
 
     /// Forget every cached blob location that points into `pack` (the pack vanished remotely).
     pub fn blobs_forget_pack(&self, pack: Hash) -> Result<()> {
         self.with(|c| {
-            c.execute("DELETE FROM remote_blobs WHERE pack=?1", [pack.0.to_vec()])?;
-            c.execute("DELETE FROM remote_packs WHERE id=?1", [pack.0.to_vec()])?;
+            c.execute("DELETE FROM remote_blobs WHERE pack=?1", [&pack.0[..]])?;
+            c.execute("DELETE FROM remote_packs WHERE id=?1", [&pack.0[..]])?;
             Ok(())
         })
     }
@@ -875,21 +926,32 @@ impl Db {
     /// Cached packs with the time a listing last showed them (or this computer uploaded them).
     pub fn packs_seen(&self) -> Result<Vec<(Hash, i64)>> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT id,seen_ms FROM remote_packs")?;
-            let rows = st
-                .query_map([], |r| Ok((blob_hash(r.get(0)?)?, r.get::<_, i64>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
+            let mut st = c.prepare_cached("SELECT id,seen_ms FROM remote_packs")?;
+            let mut rows = st.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((blob_hash_ref(r.get_ref(0)?)?, r.get::<_, i64>(1)?));
+            }
+            Ok(out)
         })
     }
 
     pub fn packs_known(&self) -> Result<HashMap<Hash, u64>> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT id,size FROM remote_packs")?;
-            let rows = st
-                .query_map([], |r| Ok((blob_hash(r.get(0)?)?, r.get::<_, i64>(1)? as u64)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows.into_iter().collect())
+            let mut st = c.prepare_cached("SELECT id,size FROM remote_packs")?;
+            let mut rows = st.query([])?;
+            let mut out = HashMap::new();
+            while let Some(r) = rows.next()? {
+                out.insert(blob_hash_ref(r.get_ref(0)?)?, r.get::<_, i64>(1)? as u64);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn pack_size(&self, id: Hash) -> Result<Option<u64>> {
+        self.with(|c| {
+            let mut st = c.prepare_cached("SELECT size FROM remote_packs WHERE id=?1")?;
+            Ok(st.query_row([&id.0[..]], |r| Ok(r.get::<_, i64>(0)? as u64)).optional()?)
         })
     }
 
@@ -941,9 +1003,8 @@ impl Db {
 
     pub fn index_seen(&self, id: Hash) -> Result<bool> {
         self.with(|c| {
-            Ok(c.query_row("SELECT 1 FROM remote_indexes WHERE id=?1", [id.0.to_vec()], |_| Ok(()))
-                .optional()?
-                .is_some())
+            let mut st = c.prepare_cached("SELECT 1 FROM remote_indexes WHERE id=?1")?;
+            Ok(st.query_row([&id.0[..]], |_| Ok(())).optional()?.is_some())
         })
     }
     pub fn index_mark_seen(&self, id: Hash) -> Result<()> {

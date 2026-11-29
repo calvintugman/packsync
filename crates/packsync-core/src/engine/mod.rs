@@ -92,6 +92,9 @@ pub struct Engine {
     /// Leases read ahead of a session start ([`Engine::prefetch_leases`]), with when they were read.
     manifests: parking_lot::Mutex<Vec<(SnapshotId, Arc<Manifest>)>>,
     lease_cache: parking_lot::Mutex<HashMap<InstanceId, (std::time::Instant, Vec<crate::remote::LeaseRecord>)>>,
+    /// Last `(local_base, head_etag)` returned as `Moved` by [`Engine::poll_remote_head`], preventing repeated
+    /// background reconciles if an unresolvable remote fork leaves `base` and `head.json` unchanged.
+    bg_polled_head: parking_lot::Mutex<HashMap<InstanceId, (SnapshotId, String)>>,
 }
 
 impl Engine {
@@ -125,6 +128,7 @@ impl Engine {
             defer_leases: std::sync::atomic::AtomicBool::new(false),
             manifests: Default::default(),
             lease_cache: Default::default(),
+            bg_polled_head: Default::default(),
         };
         e.register_launcher(Arc::new(GenericLauncher));
         Ok(Arc::new(e))
@@ -146,7 +150,13 @@ impl Engine {
     }
 
     pub(crate) fn upload_concurrency(&self) -> usize {
-        self.runtime_opts.read().upload_concurrency
+        let configured = self.runtime_opts.read().upload_concurrency;
+        if configured == 4
+            && let Ok(st) = self.storage()
+        {
+            return st.capabilities().recommended_concurrency.max(configured);
+        }
+        configured
     }
 
     pub(crate) fn lease_ttl_secs(&self) -> u32 {
@@ -156,6 +166,11 @@ impl Engine {
     pub(crate) fn restore_cfg(&self) -> crate::restore::RestoreConfig {
         let mut cfg = self.cfg.restore.clone();
         cfg.keep_recovery_days = self.runtime_opts.read().keep_recovery_days;
+        if cfg.concurrency > 1
+            && let Ok(st) = self.storage()
+        {
+            cfg.concurrency = cfg.concurrency.max(st.capabilities().recommended_concurrency);
+        }
         cfg
     }
 
@@ -252,6 +267,11 @@ impl Engine {
             InstanceState::Unavailable => Error::InstanceUnavailable(inst.root.display().to_string()),
             InstanceState::Ok => Error::other("unexpected instance state"),
         })
+    }
+
+    /// Whether no game process, world lock, or live play session is currently using `inst`.
+    pub fn is_instance_idle(&self, inst: &InstanceRow) -> bool {
+        self.ensure_idle(inst).is_ok()
     }
 
     /// No game or recognised writer may be using the instance.
@@ -410,6 +430,46 @@ impl Engine {
             )));
         }
         Ok(())
+    }
+
+    /// Clear cached `(base, head_etag)` background poll state for `id` so a transient failure or
+    /// preempted reconcile will be retried on a subsequent poll.
+    pub fn clear_polled_head(&self, id: InstanceId) {
+        self.bg_polled_head.lock().remove(&id);
+    }
+
+    fn launch_request_path(&self, id: InstanceId) -> PathBuf {
+        self.locks_dir().join(format!("{id}.launch"))
+    }
+
+    /// Advertise a pending game launch across processes (`hook pre-launch` vs desktop background sync) so
+    /// any active background fast-forward cancels promptly and rolls back cleanly.
+    pub fn mark_launch_requested(&self, id: InstanceId) -> LaunchRequestGuard {
+        let path = self.launch_request_path(id);
+        if let Some(p) = path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let _ = std::fs::write(&path, crate::db::now_ms().to_string());
+        LaunchRequestGuard { path }
+    }
+
+    /// Whether a launch of `id` was requested within the last 60 seconds by this or another process.
+    pub fn is_launch_requested(&self, id: InstanceId) -> bool {
+        let path = self.launch_request_path(id);
+        let Ok(raw) = std::fs::read_to_string(&path) else { return false };
+        let Ok(ts) = raw.trim().parse::<i64>() else { return false };
+        (crate::db::now_ms() - ts).abs() < 60_000
+    }
+}
+
+/// Removes the cross-process launch-request marker when the pre-launch phase completes.
+pub struct LaunchRequestGuard {
+    path: PathBuf,
+}
+
+impl Drop for LaunchRequestGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 

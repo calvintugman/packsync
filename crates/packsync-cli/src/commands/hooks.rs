@@ -111,24 +111,42 @@ fn run_chained(argv: &[String]) -> i32 {
 /// The cloud work Prism does not have to wait for, in a detached `packsync hook lease|finish`.
 fn spawn_background(id: InstanceId, cli: &Cli, what: &str) {
     let Ok(me) = std::env::current_exe() else { return };
-    let mut cmd = Command::new(me);
-    if let Some(d) = &cli.config_dir {
-        cmd.arg("--config-dir").arg(d);
-    }
-    if let Some(d) = &cli.state_dir {
-        cmd.arg("--state-dir").arg(d);
-    }
-    cmd.args(["--quiet", "hook", what, "--instance"])
-        .arg(id.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let build_cmd = |flags: u32| {
+        let mut cmd = Command::new(&me);
+        if let Some(d) = &cli.config_dir {
+            cmd.arg("--config-dir").arg(d);
+        }
+        if let Some(d) = &cli.state_dir {
+            cmd.arg("--state-dir").arg(d);
+        }
+        cmd.args(["--quiet", "hook", what, "--instance"])
+            .arg(id.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(flags);
+        }
+        #[cfg(not(windows))]
+        let _ = flags;
+        cmd
+    };
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0000_0008 | 0x0800_0000); // DETACHED_PROCESS | CREATE_NO_WINDOW
+        // Try breaking away from Prism's Job Object first so closing Prism never kills a background upload;
+        // fall back to standard detached flags when the parent job does not permit breakaway.
+        const DETACHED_NO_WINDOW: u32 = 0x0000_0008 | 0x0800_0000;
+        const BREAKAWAY: u32 = 0x0100_0000;
+        if build_cmd(BREAKAWAY | DETACHED_NO_WINDOW).spawn().is_err() {
+            let _ = build_cmd(DETACHED_NO_WINDOW).spawn();
+        }
     }
-    let _ = cmd.spawn();
+    #[cfg(not(windows))]
+    {
+        let _ = build_cmd(0).spawn();
+    }
 }
 
 /// What Prism runs. Our part never makes the launch fail because PackSync itself is broken: only a
@@ -147,7 +165,7 @@ pub fn run_hook(cli: &Cli, h: &HookCmd, out: &Out) -> Result<i32> {
         app.engine().defer_leases(true);
         let ctx = out.ctx();
         Ok(match if pre { app.hook_pre_launch(id, &ctx) } else { app.hook_post_exit(id, &ctx) } {
-            HookOutcome::Ask { question, mut messages } => {
+            HookOutcome::Ask { question, mut messages, offline } => {
                 let answer = crate::ask::yes_no("PackSync", &question, "Play anyway", "Don't play");
                 messages.push(format!(
                     "{question} — {}",
@@ -161,7 +179,7 @@ pub fn run_hook(cli: &Cli, h: &HookCmd, out: &Out) -> Result<i32> {
                     let _ = app.hook_post_exit(id, &ctx); // close the session this launch opened
                     HookOutcome::Block { message: "the launch was cancelled".into(), exit_code: 1 }
                 } else {
-                    HookOutcome::Proceed { messages, upload: None }
+                    HookOutcome::Proceed { messages, upload: None, session_opened: true, background: !offline }
                 }
             }
             HookOutcome::ChooseVersion { question, cloud_head, mut messages } => {
@@ -175,12 +193,27 @@ pub fn run_hook(cli: &Cli, h: &HookCmd, out: &Out) -> Result<i32> {
                     Some(r) => match app.engine().resolve_conflict(id, r, &ctx) {
                         // resolved (both versions stay in the history): the launch check again, now clean
                         Ok(_) => match app.hook_pre_launch(id, &ctx) {
-                            HookOutcome::Proceed { messages: m, upload } => {
+                            HookOutcome::Proceed { messages: m, upload, session_opened, background } => {
                                 messages.extend(m);
-                                HookOutcome::Proceed { messages, upload }
+                                HookOutcome::Proceed { messages, upload, session_opened, background }
                             }
-                            HookOutcome::Ask { .. } | HookOutcome::ChooseVersion { .. } => {
-                                HookOutcome::Proceed { messages, upload: None }
+                            HookOutcome::Ask { messages: m, offline, .. } => {
+                                messages.extend(m);
+                                HookOutcome::Proceed {
+                                    messages,
+                                    upload: None,
+                                    session_opened: true,
+                                    background: !offline,
+                                }
+                            }
+                            HookOutcome::ChooseVersion { messages: m, .. } => {
+                                messages.extend(m);
+                                HookOutcome::Proceed {
+                                    messages,
+                                    upload: None,
+                                    session_opened: false,
+                                    background: false,
+                                }
                             }
                             block => block,
                         },
@@ -196,18 +229,22 @@ pub fn run_hook(cli: &Cli, h: &HookCmd, out: &Out) -> Result<i32> {
         })
     })();
     let mut spawn_lease = false;
+    let mut close_on_chain_fail = false;
     match ours {
         Ok(HookOutcome::Block { message, exit_code }) => {
             eprintln!("PackSync stopped the launch: {message}");
             return Ok(exit_code.max(1));
         }
-        Ok(HookOutcome::Proceed { messages, .. }) => {
+        Ok(HookOutcome::Proceed { messages, upload, session_opened, background }) => {
             for m in messages {
                 eprintln!("PackSync: {m}");
             }
             if pre {
-                spawn_lease = true;
-            } else if let Ok(id) = InstanceId::parse(&args.instance) {
+                spawn_lease = background;
+                close_on_chain_fail = session_opened;
+            } else if (upload.is_some() || background)
+                && let Ok(id) = InstanceId::parse(&args.instance)
+            {
                 spawn_background(id, cli, "finish");
             }
         }
@@ -215,13 +252,16 @@ pub fn run_hook(cli: &Cli, h: &HookCmd, out: &Out) -> Result<i32> {
         Err(e) => eprintln!("PackSync could not run its part of the hook ({e}); continuing without syncing"),
     }
     let code = run_chained(&args.chained);
-    if spawn_lease && let Ok(id) = InstanceId::parse(&args.instance) {
-        if code == 0 {
+    if code == 0 {
+        if spawn_lease && let Ok(id) = InstanceId::parse(&args.instance) {
             spawn_background(id, cli, "lease");
-        } else if let Ok(app) = open_app(cli) {
-            app.engine().defer_leases(true);
-            let _ = app.hook_post_exit(id, &out.ctx());
         }
+    } else if close_on_chain_fail
+        && let Ok(id) = InstanceId::parse(&args.instance)
+        && let Ok(app) = open_app(cli)
+    {
+        app.engine().defer_leases(true);
+        let _ = app.hook_post_exit(id, &out.ctx());
     }
     Ok(code)
 }
@@ -234,13 +274,34 @@ fn background(cli: &Cli, a: &HookArgs, finish: bool, out: &Out) -> Result<i32> {
     let app = open_app(cli)?;
     let ctx = out.ctx();
     let r = if finish {
-        app.engine().upload_pending(id, false, &ctx).map(|_| ()).and_then(|_| app.engine().release_lease(id, &ctx))
+        // Upload pending snapshots FIRST while the advisory lease still signals to other PCs that this
+        // session's save is in flight. If another process (the desktop app) is currently uploading (`Busy`),
+        // leave the lease in place so it covers that upload too; otherwise always release it afterwards.
+        let (upload_res, busy) = match app.engine().upload_pending(id, false, &ctx) {
+            Ok(_) | Err(Error::NotFound(_)) => (Ok(()), false),
+            Err(Error::Busy(_)) => (Ok(()), true),
+            Err(e) => (Err(e), false),
+        };
+        if !busy
+            && let Err(e) = app.engine().release_lease(id, &ctx)
+            && !matches!(e, Error::NotFound(_))
+            && !packsync_app::is_connectivity_error(&e)
+        {
+            app.engine().db().event(Some(id), "warn", "background_hook", &e.to_string());
+        }
+        upload_res
     } else {
         // the lease is fresh for 2 × 120 s; refreshed every 60 s while the game runs (GTNH can take
         // several minutes to start, so a missing game process only counts after 10 minutes)
-        app.engine()
-            .keep_lease_fresh(id, std::time::Duration::from_secs(60), std::time::Duration::from_secs(600), &ctx)
-            .map(|_| ())
+        match app.engine().keep_lease_fresh(
+            id,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(600),
+            &ctx,
+        ) {
+            Ok(_) | Err(Error::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
     };
     if let Err(e) = r {
         // recorded in the activity log (this process has no terminal)

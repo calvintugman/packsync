@@ -308,7 +308,12 @@ pub trait Storage: Send + Sync {
     fn put(&self, key: &str, src: PutSource<'_>, opts: &PutOptions, ctx: &OpCtx) -> StorageResult<ObjectInfo>;
     /// Delete every physical object carrying `key`. Only the retention logic calls this.
     fn delete(&self, key: &str, mode: DeleteMode, ctx: &OpCtx) -> StorageResult<()>;
+    /// Deletion and quota.
     fn quota(&self, ctx: &OpCtx) -> StorageResult<Option<Quota>>;
+
+    /// Advisory hint of the plaintext size of `key`, so encrypting wrappers can compute ranged-read
+    /// boundaries without an extra `stat` round trip.
+    fn hint_plain_size(&self, _key: &str, _plain_size: u64) {}
 
     /// Read a small object together with its metadata (and so its version). `None` if it does not
     /// exist. Providers that can do it in one request (S3: the GET returns the ETag) override this.

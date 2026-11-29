@@ -177,7 +177,8 @@ impl PackWriter {
             // identical content already staged: keep the existing file
             let _ = fs::remove_file(&self.tmp);
         } else {
-            fs::rename(&self.tmp, &path).map_err(|e| Error::io(format!("renaming pack into {}", path.display()), e))?;
+            crate::fsutil::rename_with_retry(&self.tmp, &path)
+                .map_err(|e| Error::io(format!("renaming pack into {}", path.display()), e))?;
             crate::fsutil::fsync_dir(&self.dir);
         }
         Ok(FinishedPack { id, path, size: self.offset, entries: footer.entries })

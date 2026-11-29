@@ -73,7 +73,10 @@ impl JobRunner {
                 e.info.state == JobState::Running && e.info.method == method && e.info.instance == instance
             }) {
                 let existing = *existing;
-                if COALESCED.contains(&method) && g[&existing].params == params {
+                let same_or_stronger_upload = method == "instance.upload"
+                    && (g[&existing].params == params
+                        || g[&existing].params.get("force") == Some(&serde_json::Value::Bool(true)));
+                if same_or_stronger_upload || (COALESCED.contains(&method) && g[&existing].params == params) {
                     return Ok(existing);
                 }
                 return Err(Error::Busy(format!(
@@ -125,6 +128,11 @@ impl JobRunner {
             JobState::Cancelled => "cancelled",
             _ => "failed",
         };
+        if let Some(err) = &error
+            && let Some(e) = self.inner.lock().get(&id)
+        {
+            tracing::warn!(target: "packsync_app", method = %e.info.method, code = %err.code, error = %err.message, "job failed");
+        }
         let _ = self.db.job_finish(id, db_state, error.as_ref().map(|e| e.message.as_str()));
         let mut g = self.inner.lock();
         if let Some(e) = g.get_mut(&id) {
@@ -156,6 +164,19 @@ impl JobRunner {
             }
             _ => false,
         }
+    }
+
+    /// Cancel every running job matching `method` and `instance` (for example preempting a background
+    /// reconcile when the user starts the game), returning their IDs so callers can wait for lock release.
+    pub fn cancel_matching(&self, method: &str, instance: Option<InstanceId>) -> Vec<JobId> {
+        let mut cancelled = Vec::new();
+        for (id, e) in self.inner.lock().iter() {
+            if e.info.state == JobState::Running && e.info.method == method && e.info.instance == instance {
+                e.cancel.cancel();
+                cancelled.push(*id);
+            }
+        }
+        cancelled
     }
 
     pub fn get(&self, id: JobId) -> Option<JobInfo> {

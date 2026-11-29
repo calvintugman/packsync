@@ -35,6 +35,26 @@ pub fn stat_nofollow(path: &Path) -> io::Result<FileStat> {
     Ok(stat_from_md(path, &md))
 }
 
+/// Stat many paths in parallel on platforms where [`stat_nofollow`] opens a kernel handle per file
+/// (Windows). Preserves input order (`None` when `stat_nofollow` fails).
+pub fn stat_many_nofollow(paths: &[PathBuf], threads: usize) -> Vec<Option<FileStat>> {
+    if !COMPLETING_STATS_COSTS || paths.len() < 32 {
+        return paths.iter().map(|p| stat_nofollow(p).ok()).collect();
+    }
+    let mut out: Vec<Option<FileStat>> = vec![None; paths.len()];
+    let per = paths.len().div_ceil(threads.clamp(1, 16));
+    std::thread::scope(|s| {
+        for (p_chunk, o_chunk) in paths.chunks(per).zip(out.chunks_mut(per)) {
+            s.spawn(move || {
+                for (p, slot) in p_chunk.iter().zip(o_chunk.iter_mut()) {
+                    *slot = stat_nofollow(p).ok();
+                }
+            });
+        }
+    });
+    out
+}
+
 /// Convert already-fetched (non-following) metadata, e.g. from `DirEntry::metadata`.
 pub fn stat_from_md(path: &Path, md: &fs::Metadata) -> FileStat {
     let mut st = quick_stat(md);
@@ -318,6 +338,66 @@ pub fn fsync_dir(dir: &Path) {
     let _ = dir;
 }
 
+/// Maximum retry attempts for a transient Windows file-lock error (`0` when not retryable).
+///
+/// Sharing/lock violations (`32`, `33`) from Windows Defender or Search Indexer get up to 4 retries;
+/// `ERROR_ACCESS_DENIED` (`5`) gets at most 2 brief retries so genuine ACL / Controlled Folder Access
+/// denials fail promptly instead of stalling scans or restores.
+pub fn windows_lock_max_attempts(e: &io::Error) -> u32 {
+    #[cfg(windows)]
+    {
+        match e.raw_os_error() {
+            Some(32 | 33) => 4,
+            Some(5) => 2,
+            _ => 0,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        0
+    }
+}
+
+/// Whether `e` is a transient Windows file-lock / sharing error (for example Windows Defender or
+/// Search Indexer scanning a newly written file).
+pub fn is_windows_transient_lock(e: &io::Error) -> bool {
+    windows_lock_max_attempts(e) > 0
+}
+
+/// Rename `from` to `to`, handling long paths and retrying brief Windows sharing/access locks
+/// (antivirus or indexer scans) before failing.
+pub fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let from_lp = long_path(from);
+    let to_lp = long_path(to);
+    #[cfg(windows)]
+    {
+        const DELAYS_MS: [u64; 6] = [15, 30, 60, 120, 240, 400];
+        let mut attempt = 0;
+        loop {
+            match fs::rename(&from_lp, &to_lp) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_windows_transient_lock(&e) && attempt < DELAYS_MS.len() => {
+                    if e.raw_os_error() == Some(5) {
+                        // Read-only / directory targets or persistent ACL denials fail fast after 2 brief tries.
+                        if attempt >= 2 || fs::metadata(&to_lp).is_ok_and(|m| m.is_dir() || m.permissions().readonly())
+                        {
+                            return Err(e);
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&from_lp, &to_lp)
+    }
+}
+
 /// Write `bytes` to `path` atomically and durably: temp file in the same directory, fsync, rename,
 /// fsync the directory. Readers see either the old or the new content, never a mix.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -332,7 +412,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut f = File::create(long_path(&tmp))?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        fs::rename(long_path(&tmp), long_path(path))
+        rename_with_retry(&tmp, path)
     })();
     if res.is_err() {
         let _ = fs::remove_file(long_path(&tmp));

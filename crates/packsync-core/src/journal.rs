@@ -218,7 +218,7 @@ pub fn trash_path(txd: &Path, rel: &str) -> PathBuf {
 }
 
 fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::rename(long_path(from), long_path(to))
+    crate::fsutil::rename_with_retry(from, to)
 }
 
 fn ensure_parent(p: &Path) -> std::io::Result<()> {

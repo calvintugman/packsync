@@ -151,6 +151,23 @@ pub fn process_start_ms(pid: u32) -> Option<i64> {
     sys.process(sysinfo::Pid::from_u32(pid)).map(|p| p.start_time() as i64 * 1000)
 }
 
+/// Is `pid` a child, grandchild, ... of `ancestor`? A game relaunched by a wrapper (lwjgl3ify starts a
+/// second JVM and waits on it) runs as a descendant of the process PackSync first saw.
+pub fn is_descendant_of(pid: u32, ancestor: u32) -> bool {
+    let sys = System::new_with_specifics(
+        RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing().without_tasks()),
+    );
+    let mut cur = sysinfo::Pid::from_u32(pid);
+    for _ in 0..8 {
+        let Some(parent) = sys.process(cur).and_then(|p| p.parent()) else { return false };
+        if parent.as_u32() == ancestor {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
 /// World folders whose `session.lock` is locked by another process (Minecraft holds it while a
 /// world is open). Missing locks and probe errors count as "not held".
 pub fn world_locks_held(game_root: &Path) -> Vec<PathBuf> {

@@ -44,27 +44,49 @@ impl Engine {
         info.tags.get("ps").is_some_and(|v| v == "1") || self.storage().is_ok_and(|s| s.capabilities().owned_namespace)
     }
 
-    fn mark(&self, remote: &Remote, m: &Manifest, live: &mut Live, ctx: &OpCtx) -> Result<()> {
-        for e in m.entries.iter().filter(|e| e.is_file()) {
-            match (e.r, e.h) {
-                (Some(r), _) => {
-                    live.blobs.insert(r);
-                    if let std::collections::hash_map::Entry::Vacant(slot) = live.recipes.entry(r) {
-                        let bytes = remote.read_blob(r, ctx).map_err(|err| {
-                            Error::Corrupt(format!(
-                                "cleanup refused: the recipe of {} (needed by a snapshot that is kept) cannot be read: {err}. Run `packsync verify --remote` first",
-                                e.p
-                            ))
-                        })?;
-                        let recipe = Recipe::decode(&bytes, e.s)?;
-                        slot.insert(recipe.chunks.iter().map(|(h, _)| *h).collect());
+    fn mark_many(&self, remote: &Remote, manifests: &[&Manifest], live: &mut Live, ctx: &OpCtx) -> Result<()> {
+        let mut to_fetch: Vec<(Hash, String, u64)> = vec![];
+        for m in manifests {
+            for e in m.entries.iter().filter(|e| e.is_file()) {
+                match (e.r, e.h) {
+                    (Some(r), _) => {
+                        live.blobs.insert(r);
+                        if let Some(chunks) = live.recipes.get(&r) {
+                            live.blobs.extend(chunks.iter().copied());
+                        } else {
+                            to_fetch.push((r, e.p.clone(), e.s));
+                        }
                     }
-                    live.blobs.extend(live.recipes[&r].iter().copied());
+                    (None, Some(h)) => {
+                        live.blobs.insert(h);
+                    }
+                    _ => {}
                 }
-                (None, Some(h)) => {
-                    live.blobs.insert(h);
+            }
+        }
+        if !to_fetch.is_empty() {
+            let hashes: Vec<Hash> = to_fetch.iter().map(|(r, _, _)| *r).collect();
+            let conc = remote.storage.capabilities().recommended_concurrency.clamp(2, 16);
+            let fetched = remote.read_blobs(&hashes, conc, ctx)?;
+            for (r, path, size) in to_fetch {
+                if let std::collections::hash_map::Entry::Vacant(vac) = live.recipes.entry(r) {
+                    let bytes = match fetched.get(&r) {
+                        Some(Ok(b)) => b,
+                        Some(Err(err)) => {
+                            return Err(Error::Corrupt(format!(
+                                "cleanup refused: the recipe of {path} (needed by a snapshot that is kept) cannot be read: {err}. Run `packsync verify --remote` first"
+                            )));
+                        }
+                        None => {
+                            return Err(Error::Corrupt(format!(
+                                "cleanup refused: the recipe of {path} (needed by a snapshot that is kept) cannot be read: missing. Run `packsync verify --remote` first"
+                            )));
+                        }
+                    };
+                    let recipe = Recipe::decode(bytes, size)?;
+                    vac.insert(recipe.chunks.iter().map(|(h, _)| *h).collect());
                 }
-                _ => {}
+                live.blobs.extend(live.recipes[&r].iter().copied());
             }
         }
         Ok(())
@@ -126,30 +148,30 @@ impl Engine {
                     }
                 }
             }
-            for (id, m) in &manifests {
-                if already.contains(id) || newly.contains(id) {
-                    continue;
-                }
-                self.mark(&remote, m, &mut live, ctx)?;
-            }
+            let mut to_mark: Vec<Manifest> = manifests
+                .into_iter()
+                .filter(|(id, _)| !already.contains(id) && !newly.contains(id))
+                .map(|(_, m)| m)
+                .collect();
             // snapshots this computer made and has not published yet may reuse blobs that are in the cloud
             if self.db.instance_get(*inst)?.is_some() {
                 for s in self.db.snapshots(*inst)? {
                     if matches!(s.state, SnapshotState::LocalComplete | SnapshotState::Uploading)
                         && let Ok(m) = self.manifest(*inst, s.id, ctx)
                     {
-                        self.mark(&remote, &m, &mut live, ctx)?;
+                        to_mark.push(m);
                     }
                 }
             }
+            let refs: Vec<&Manifest> = to_mark.iter().collect();
+            self.mark_many(&remote, &refs, &mut live, ctx)?;
         }
         let _ = dev_id;
         expire.sort_by_key(|e| (e.instance, e.snapshot));
 
         // ---- packs
         ctx.phase(Phase::Verify, "looking for objects nothing needs");
-        let packs = remote.list_packs(ctx)?;
-        let mut kept_unknown: Vec<String> = remote.list_unrecognised("packs/", ".pack", ctx)?;
+        let (packs, mut kept_unknown) = remote.list_packs_partitioned(ctx)?;
         let mut delete_packs: Vec<GcObject> = vec![];
         let mut partial = PartialSummary::default();
         let mut deleted_pack_ids: HashSet<Hash> = HashSet::new();
@@ -231,10 +253,10 @@ impl Engine {
         }
 
         // ---- indexes
-        let infos = remote.list_index_infos(ctx)?;
-        kept_unknown.extend(remote.list_unrecognised("index/", ".idx", ctx)?);
+        let (infos, unrecognised_indexes) = remote.list_indexes_partitioned(ctx)?;
+        kept_unknown.extend(unrecognised_indexes);
         let mut delete_indexes: Vec<GcObject> = vec![];
-        let mut eligible: Vec<(Hash, ObjectInfo, IndexDoc)> = vec![];
+        let mut to_read: Vec<(Hash, ObjectInfo, i64)> = vec![];
         for (id, info) in infos {
             ctx.check()?;
             if !self.is_ours(&info) {
@@ -245,25 +267,47 @@ impl Engine {
             if age.is_none_or(|a| a * 3_600_000 < grace_ms) {
                 continue;
             }
-            let doc = match remote.get_index(id, ctx) {
-                Ok(d) => d,
-                Err(Error::Corrupt(_) | Error::Invalid { .. } | Error::Unsupported(_)) => {
-                    kept_unknown.push(format!("{} (cannot be read: left alone)", info.key));
-                    continue;
+            to_read.push((id, info, age.unwrap_or(0)));
+        }
+        let mut eligible: Vec<(Hash, ObjectInfo, IndexDoc)> = vec![];
+        if !to_read.is_empty() {
+            let slots: Vec<parking_lot::Mutex<Option<Result<IndexDoc>>>> =
+                to_read.iter().map(|_| parking_lot::Mutex::new(None)).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let workers = remote.storage.capabilities().recommended_concurrency.clamp(2, 8).min(to_read.len());
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        while !ctx.is_cancelled() {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((id, _, _)) = to_read.get(i) else { return };
+                            *slots[i].lock() = Some(remote.get_index(*id, ctx));
+                        }
+                    });
                 }
-                Err(e) => return Err(e),
-            };
-            let needed = doc.packs.iter().any(|p| packs.contains_key(&p.id) && !deleted_pack_ids.contains(&p.id));
-            if !needed {
-                delete_indexes.push(GcObject {
-                    key: info.key.clone(),
-                    kind: "index".into(),
-                    size: info.size,
-                    age_hours: age.unwrap_or(0),
-                    reason: "describes only packs that are gone or being removed".into(),
-                });
-            } else {
-                eligible.push((id, info, doc));
+            });
+            ctx.check()?;
+            for ((id, info, age), slot) in to_read.into_iter().zip(slots) {
+                let doc = match slot.into_inner().unwrap_or_else(|| remote.get_index(id, ctx)) {
+                    Ok(d) => d,
+                    Err(Error::Corrupt(_) | Error::Invalid { .. } | Error::Unsupported(_)) => {
+                        kept_unknown.push(format!("{} (cannot be read: left alone)", info.key));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let needed = doc.packs.iter().any(|p| packs.contains_key(&p.id) && !deleted_pack_ids.contains(&p.id));
+                if !needed {
+                    delete_indexes.push(GcObject {
+                        key: info.key.clone(),
+                        kind: "index".into(),
+                        size: info.size,
+                        age_hours: age,
+                        reason: "describes only packs that are gone or being removed".into(),
+                    });
+                } else {
+                    eligible.push((id, info, doc));
+                }
             }
         }
 

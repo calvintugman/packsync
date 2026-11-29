@@ -475,8 +475,7 @@ pub fn call(app: &Arc<App>, method: &str, params: Value, ctx: &OpCtx) -> Result<
         }
         "instances.disable" => {
             let a: Inst = p(&params)?;
-            e.disable_sync(a.instance)?;
-            app.bus().emit(crate::events::AppEvent::InstanceChanged { instance: a.instance });
+            app.disable_sync(a.instance)?;
             Ok(json!({ "instance": a.instance, "sync_enabled": false }))
         }
         "instance.decide_unknown" => {

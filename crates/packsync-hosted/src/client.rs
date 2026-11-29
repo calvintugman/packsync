@@ -581,8 +581,8 @@ impl Storage for HostedStorage {
                 src.len()
             )));
         }
-        let data: Vec<u8> = match &src {
-            PutSource::Bytes(b) => b.to_vec(),
+        let data: std::borrow::Cow<'_, [u8]> = match &src {
+            PutSource::Bytes(b) => std::borrow::Cow::Borrowed(b),
             PutSource::File { path, len } => {
                 let mut v = Vec::with_capacity(*len as usize);
                 std::fs::File::open(path)?.take(len + 1).read_to_end(&mut v)?;
@@ -592,7 +592,7 @@ impl Storage for HostedStorage {
                         v.len()
                     )));
                 }
-                v
+                std::borrow::Cow::Owned(v)
             }
         };
         if let Some(d) = &opts.digest

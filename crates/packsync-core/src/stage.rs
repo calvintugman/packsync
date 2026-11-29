@@ -59,11 +59,30 @@ struct Pending {
     kind: u8,
 }
 
+/// Minimum stored bytes of non-world content before opening a dedicated stable pack alongside an open
+/// volatile world pack. Bulk mod/pack binaries (>= 256 KiB) stay strictly segregated from world saves so
+/// cleanup (`gc`) can reclaim old world packs completely, while a tiny session config tweak (`options.txt`,
+/// `emi.json`) coalesces into the session's world pack instead of spending a second upload & object slot.
+const SEGREGATE_MIN_BYTES: u64 = 256 * 1024;
+
+/// Whether `path_hint` belongs to mutable world state (`saves/`, `.mca`, `.mcr`).
+///
+/// Keeping volatile world blobs in separate pack files from immutable mod/config blobs prevents
+/// long-lived mod/config entries from pinning superseded world packs alive during cleanup (`gc`).
+fn is_volatile_path(path_hint: &str) -> bool {
+    path_hint.starts_with("saves/")
+        || path_hint.contains("/saves/")
+        || path_hint
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("mca") || ext.eq_ignore_ascii_case("mcr"))
+}
+
 /// The blobs one thread has produced for the file it is working on.
 #[derive(Default)]
 struct Run {
     blobs: Vec<Pending>,
     bytes: u64,
+    volatile: bool,
 }
 
 pub struct StagingSink {
@@ -73,8 +92,14 @@ pub struct StagingSink {
     level: i32,
     /// Blobs staged by earlier, still unpublished local snapshots of this device.
     known_local: HashSet<Hash>,
+    /// Bounded snapshot of `remote_blobs` (`blob_hash -> pack_hash`) for lock-free deduplication across
+    /// hashing threads; `None` falls back to indexed SQLite lookups when the table is very large.
+    known_remote: Option<HashMap<Hash, Hash>>,
     seen: Mutex<HashSet<Hash>>,
-    writer: Mutex<Option<PackWriter>>,
+    writer_stable: Mutex<Option<PackWriter>>,
+    writer_volatile: Mutex<Option<PackWriter>>,
+    /// Non-volatile blobs buffered until [`SEGREGATE_MIN_BYTES`] is reached.
+    stable_buf: Mutex<Run>,
     /// Per hashing thread: the blobs of the file in progress, not yet in the pack.
     runs: Mutex<HashMap<ThreadId, Run>>,
     finished: Mutex<Vec<FinishedPack>>,
@@ -97,14 +122,18 @@ pub struct StagedOutput {
 impl StagingSink {
     pub fn new(db: Arc<Db>, dir: PathBuf, target: u64, level: i32, known_local: HashSet<Hash>) -> Result<StagingSink> {
         std::fs::create_dir_all(&dir).map_err(|e| crate::error::Error::io(format!("creating {}", dir.display()), e))?;
+        let known_remote = db.remote_blob_packs_bounded()?;
         Ok(StagingSink {
             db,
             dir,
             target,
             level,
             known_local,
+            known_remote,
             seen: Mutex::new(HashSet::new()),
-            writer: Mutex::new(None),
+            writer_stable: Mutex::new(None),
+            writer_volatile: Mutex::new(None),
+            stable_buf: Mutex::new(Run::default()),
             runs: Mutex::new(HashMap::new()),
             finished: Mutex::new(vec![]),
             reused_packs: Mutex::new(HashSet::new()),
@@ -121,13 +150,12 @@ impl StagingSink {
         &self.dir
     }
 
-    /// Append a run's blobs to the open pack, back to back, starting a new pack whenever one is full.
-    fn append(&self, run: Run) -> Result<()> {
-        if run.blobs.is_empty() {
+    fn append_to(&self, slot: &Mutex<Option<PackWriter>>, blobs: Vec<Pending>) -> Result<()> {
+        if blobs.is_empty() {
             return Ok(());
         }
-        let mut g = self.writer.lock();
-        for p in run.blobs {
+        let mut g = slot.lock();
+        for p in blobs {
             if g.is_none() {
                 *g = Some(PackWriter::create(&self.dir, self.target)?);
             }
@@ -141,7 +169,31 @@ impl StagingSink {
         Ok(())
     }
 
-    /// Flush the open pack and return everything staged.
+    /// Append a run's blobs to the matching open pack (stable vs volatile), starting a new pack whenever full.
+    fn append(&self, run: Run) -> Result<()> {
+        if run.blobs.is_empty() {
+            return Ok(());
+        }
+        if run.volatile {
+            return self.append_to(&self.writer_volatile, run.blobs);
+        }
+        if self.writer_stable.lock().is_some() {
+            return self.append_to(&self.writer_stable, run.blobs);
+        }
+        let promoted = {
+            let mut buf = self.stable_buf.lock();
+            buf.bytes += run.bytes;
+            buf.blobs.extend(run.blobs);
+            let threshold = SEGREGATE_MIN_BYTES.min(self.target);
+            (buf.bytes >= threshold).then(|| std::mem::take(&mut *buf))
+        };
+        if let Some(taken) = promoted {
+            self.append_to(&self.writer_stable, taken.blobs)?;
+        }
+        Ok(())
+    }
+
+    /// Flush the open packs and return everything staged.
     pub fn finish(self) -> Result<StagedOutput> {
         // blobs of files whose thread never said it was done (it cannot happen through the scanner, but
         // dropping them would leave blobs that were marked as staged out of every pack)
@@ -149,11 +201,22 @@ impl StagingSink {
         for run in leftovers {
             self.append(run)?;
         }
-        if let Some(w) = self.writer.lock().take() {
-            if w.is_empty() {
-                w.discard();
+        let rem = std::mem::take(&mut *self.stable_buf.lock());
+        if !rem.blobs.is_empty() {
+            let coalesce_into_volatile = self.writer_stable.lock().is_none() && self.writer_volatile.lock().is_some();
+            if coalesce_into_volatile {
+                self.append_to(&self.writer_volatile, rem.blobs)?;
             } else {
-                self.finished.lock().push(w.finish()?);
+                self.append_to(&self.writer_stable, rem.blobs)?;
+            }
+        }
+        for slot in [&self.writer_stable, &self.writer_volatile] {
+            if let Some(w) = slot.lock().take() {
+                if w.is_empty() {
+                    w.discard();
+                } else {
+                    self.finished.lock().push(w.finish()?);
+                }
             }
         }
         Ok(StagedOutput {
@@ -173,8 +236,11 @@ impl StagingSink {
     /// Abandon everything staged so far (failed or cancelled snapshot).
     pub fn discard(self) {
         self.runs.lock().clear();
-        if let Some(w) = self.writer.lock().take() {
-            w.discard();
+        self.stable_buf.lock().blobs.clear();
+        for slot in [&self.writer_stable, &self.writer_volatile] {
+            if let Some(w) = slot.lock().take() {
+                w.discard();
+            }
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -190,7 +256,11 @@ impl BlobSink for StagingSink {
             self.blobs_reused.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
-        if let Some((pack, _)) = self.db.blob_lookup(hash)? {
+        let remote_pack = match &self.known_remote {
+            Some(map) => map.get(&hash).copied(),
+            None => self.db.blob_lookup(hash)?.map(|(pack, _)| pack),
+        };
+        if let Some(pack) = remote_pack {
             self.reused_packs.lock().insert(pack);
             self.blobs_reused.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
@@ -213,9 +283,19 @@ impl BlobSink for StagingSink {
         let full_run = {
             let mut runs = self.runs.lock();
             let run = runs.entry(std::thread::current().id()).or_default();
+            if run.blobs.is_empty() {
+                run.volatile = is_volatile_path(path_hint);
+            }
             run.bytes += stored.len() as u64;
             run.blobs.push(Pending { hash, codec, stored, raw_len: raw.len(), kind });
-            (run.bytes >= RUN_MAX_BYTES).then(|| std::mem::take(run))
+            if run.bytes >= RUN_MAX_BYTES {
+                let volatile = run.volatile;
+                let taken = std::mem::take(run);
+                run.volatile = volatile;
+                Some(taken)
+            } else {
+                None
+            }
         };
         if let Some(run) = full_run {
             self.append(run)?;
@@ -235,6 +315,7 @@ impl BlobSink for StagingSink {
 /// A sink that stages nothing and only counts what *would* be new (dry-run previews).
 pub struct CountingSink {
     pub db: Arc<Db>,
+    known_remote: Option<HashMap<Hash, Hash>>,
     pub seen: Mutex<HashSet<Hash>>,
     pub new_blobs: AtomicU64,
     pub new_bytes: AtomicU64,
@@ -242,13 +323,27 @@ pub struct CountingSink {
 
 impl CountingSink {
     pub fn new(db: Arc<Db>) -> Self {
-        Self { db, seen: Mutex::new(HashSet::new()), new_blobs: AtomicU64::new(0), new_bytes: AtomicU64::new(0) }
+        let known_remote = db.remote_blob_packs_bounded().ok().flatten();
+        Self {
+            db,
+            known_remote,
+            seen: Mutex::new(HashSet::new()),
+            new_blobs: AtomicU64::new(0),
+            new_bytes: AtomicU64::new(0),
+        }
     }
 }
 
 impl BlobSink for CountingSink {
     fn offer(&self, hash: Hash, raw: &[u8], _kind: u8, _path_hint: &str, _compress: Compress) -> Result<bool> {
-        if !self.seen.lock().insert(hash) || self.db.blob_known(hash)? {
+        if !self.seen.lock().insert(hash) {
+            return Ok(false);
+        }
+        let known = match &self.known_remote {
+            Some(map) => map.contains_key(&hash),
+            None => self.db.blob_known(hash)?,
+        };
+        if known {
             return Ok(false);
         }
         self.new_blobs.fetch_add(1, Ordering::Relaxed);
@@ -315,5 +410,40 @@ mod tests {
         sink.offer(h, &b, KIND_DATA, "a", Compress::Never).unwrap();
         sink.discard();
         assert!(!d.path().join("s").exists());
+    }
+
+    #[test]
+    fn segregates_volatile_world_blobs_from_immutable_mod_blobs() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open_memory().unwrap());
+
+        // Bulk mod binaries (>= 256 KiB) and world saves land in separate packs so GC can reclaim old world packs.
+        let sink = StagingSink::new(db.clone(), d.path().join("s1"), 16 << 20, 3, HashSet::new()).unwrap();
+        let (mod_h, mod_b) = blob(101, 300 * 1024);
+        let (world_h, world_b) = blob(102, 64 * 1024);
+        assert!(sink.offer(mod_h, &mod_b, KIND_DATA, ".minecraft/mods/create.jar", Compress::Auto).unwrap());
+        sink.end_of_file().unwrap();
+        assert!(
+            sink.offer(world_h, &world_b, KIND_DATA, ".minecraft/saves/World/region/r.0.0.mca", Compress::Auto)
+                .unwrap()
+        );
+        sink.end_of_file().unwrap();
+        let out = sink.finish().unwrap();
+        assert_eq!(out.packs.len(), 2, "bulk mod and world blobs must be written to separate packs");
+
+        // A tiny session config tweak (< 256 KiB) alongside a world save coalesces into 1 pack (no extra PUT).
+        let sink2 = StagingSink::new(db, d.path().join("s2"), 16 << 20, 3, HashSet::new()).unwrap();
+        let (cfg_h, cfg_b) = blob(103, 512);
+        let (world2_h, world2_b) = blob(104, 64 * 1024);
+        assert!(sink2.offer(cfg_h, &cfg_b, KIND_DATA, ".minecraft/config/client.toml", Compress::Auto).unwrap());
+        sink2.end_of_file().unwrap();
+        assert!(
+            sink2
+                .offer(world2_h, &world2_b, KIND_DATA, ".minecraft/saves/World/region/r.0.0.mca", Compress::Auto)
+                .unwrap()
+        );
+        sink2.end_of_file().unwrap();
+        let out2 = sink2.finish().unwrap();
+        assert_eq!(out2.packs.len(), 1, "tiny config edit alongside a world save must coalesce into 1 pack");
     }
 }

@@ -232,7 +232,13 @@ impl Storage for FaultyStorage {
         self.inner.provider_id()
     }
     fn capabilities(&self) -> Capabilities {
-        self.inner.capabilities()
+        let mut c = self.inner.capabilities();
+        let simulates_lag = !self.plan.hidden.lock().is_empty()
+            || self.plan.rules.lock().iter().any(|r| matches!(r.rule.fault, Fault::HideFromList { .. }));
+        if simulates_lag {
+            c.list_consistency = Consistency::Eventual;
+        }
+        c
     }
 
     fn list(&self, prefix: &str, ctx: &OpCtx) -> StorageResult<Vec<ObjectInfo>> {
@@ -308,5 +314,9 @@ impl Storage for FaultyStorage {
     fn quota(&self, ctx: &OpCtx) -> StorageResult<Option<Quota>> {
         self.pre(OpKind::Quota, "")?;
         self.inner.quota(ctx)
+    }
+
+    fn hint_plain_size(&self, key: &str, plain_size: u64) {
+        self.inner.hint_plain_size(key, plain_size);
     }
 }

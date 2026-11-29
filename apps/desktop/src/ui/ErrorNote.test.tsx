@@ -41,4 +41,12 @@ describe("ErrorNote", () => {
     const { container } = render(<ErrorNote error={null} />);
     expect(container).toBeEmptyDOMElement();
   });
+
+  it("renders a dismiss button when onDismiss is provided", async () => {
+    const u = userEvent.setup();
+    const dismiss = vi.fn();
+    render(<ErrorNote error={err("offline", "network lost")} onDismiss={dismiss} />);
+    await u.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(dismiss).toHaveBeenCalledTimes(1);
+  });
 });

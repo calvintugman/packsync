@@ -9,6 +9,7 @@ export function ErrorNote({
   error,
   onSignIn,
   onRetry,
+  onDismiss,
   instanceId,
   actions: extra,
 }: {
@@ -16,6 +17,8 @@ export function ErrorNote({
   onSignIn?: () => void;
   /** Offered for problems that may pass by themselves (no network, rate limit). */
   onRetry?: () => void;
+  /** Dismiss a transient or action error banner from the screen. */
+  onDismiss?: () => void;
   instanceId?: string;
   /** Anything else the situation calls for, such as an explicit "play offline" choice. */
   actions?: ReactNode;
@@ -57,7 +60,7 @@ export function ErrorNote({
     Boolean(onRetry && isTransient(error)) ||
     (d.action === "sign_in" ? Boolean(onSignIn) : d.action !== undefined && (instanceId !== undefined || d.action === "open_settings"));
   return (
-    <Banner tone="danger" title={d.title} actions={hasActions ? actions : undefined}>
+    <Banner tone="danger" title={d.title} actions={hasActions ? actions : undefined} onDismiss={onDismiss}>
       <span>{sentence(d.message)}</span>
       {d.advice ? <span className="muted"> {d.advice}</span> : null}
     </Banner>

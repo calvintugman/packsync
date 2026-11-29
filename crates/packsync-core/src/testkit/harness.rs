@@ -68,6 +68,9 @@ impl Storage for AtomicCas {
     fn quota(&self, ctx: &OpCtx) -> crate::storage::StorageResult<Option<crate::storage::Quota>> {
         self.0.quota(ctx)
     }
+    fn hint_plain_size(&self, key: &str, plain_size: u64) {
+        self.0.hint_plain_size(key, plain_size);
+    }
 }
 
 fn untagged(mut i: crate::storage::ObjectInfo) -> crate::storage::ObjectInfo {
@@ -201,7 +204,7 @@ impl TestDevice {
 pub fn is_synced_path(rel: &str) -> bool {
     const EXCLUDE: &[&str] =
         &["logs/", "crash-reports/", "screenshots/", "shaderpacks/", "backups/", ".fabric/", "natives/", ".packsync/"];
-    if EXCLUDE.iter().any(|e| rel.starts_with(e)) {
+    if EXCLUDE.iter().any(|e| rel.starts_with(e)) || rel.contains("/.packsync/") {
         return false;
     }
     if rel.ends_with("session.lock") || rel.ends_with(".dll") || rel.ends_with(".so") {

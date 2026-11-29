@@ -15,6 +15,7 @@
 //! What the service can still see: object keys (content hashes and instance IDs, no names), sizes
 //! and times.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
@@ -98,39 +99,95 @@ impl Keys {
         }
     }
 
-    fn aad(key: &str, index: u64, last: bool) -> Vec<u8> {
-        let mut a = Vec::with_capacity(AAD_PREFIX.len() + key.len() + 13);
-        a.extend_from_slice(AAD_PREFIX);
-        a.extend_from_slice(&(key.len() as u32).to_le_bytes());
-        a.extend_from_slice(key.as_bytes());
-        a.extend_from_slice(&index.to_le_bytes());
-        a.push(last as u8);
-        a
+    fn with_aad<R>(key: &str, index: u64, last: bool, f: impl FnOnce(&[u8]) -> R) -> R {
+        let total = AAD_PREFIX.len() + key.len() + 13;
+        let mut stack = [0u8; 560];
+        if total <= stack.len() {
+            let p = AAD_PREFIX.len();
+            stack[..p].copy_from_slice(AAD_PREFIX);
+            stack[p..p + 4].copy_from_slice(&(key.len() as u32).to_le_bytes());
+            stack[p + 4..p + 4 + key.len()].copy_from_slice(key.as_bytes());
+            let idx_off = p + 4 + key.len();
+            stack[idx_off..idx_off + 8].copy_from_slice(&index.to_le_bytes());
+            stack[idx_off + 8] = last as u8;
+            f(&stack[..total])
+        } else {
+            let mut a = Vec::with_capacity(total);
+            a.extend_from_slice(AAD_PREFIX);
+            a.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            a.extend_from_slice(key.as_bytes());
+            a.extend_from_slice(&index.to_le_bytes());
+            a.push(last as u8);
+            f(&a)
+        }
+    }
+
+    fn seal_segment(&self, key: &str, content: &[u8; 32], i: u64, segments: u64, msg: &[u8], dst: &mut [u8]) {
+        let mut h = blake3::Hasher::new_keyed(&self.nonce);
+        h.update(b"nonce");
+        h.update(&(key.len() as u32).to_le_bytes());
+        h.update(key.as_bytes());
+        h.update(content);
+        h.update(&i.to_le_bytes());
+        let nonce: [u8; 24] = h.finalize().as_bytes()[..24].try_into().expect("24 bytes");
+        let sealed = Self::with_aad(key, i, i + 1 == segments, |aad| {
+            self.aead
+                .encrypt(XNonce::from_slice(&nonce), Payload { msg, aad })
+                .expect("encryption of an in-memory buffer cannot fail")
+        });
+        dst[..24].copy_from_slice(&nonce);
+        dst[24..].copy_from_slice(&sealed);
     }
 
     fn seal(&self, key: &str, plain: &[u8]) -> Vec<u8> {
-        let content = blake3::keyed_hash(&self.nonce, plain);
+        let content_hash = blake3::keyed_hash(&self.nonce, plain);
+        let content = content_hash.as_bytes();
         let segments = (plain.len() as u64).div_ceil(SEGMENT).max(1);
-        let mut out = Vec::with_capacity(sealed_len(plain.len() as u64) as usize);
-        for i in 0..segments {
-            let start = (i * SEGMENT) as usize;
-            let end = (start + SEGMENT as usize).min(plain.len());
-            let mut h = blake3::Hasher::new_keyed(&self.nonce);
-            h.update(b"nonce");
-            h.update(&(key.len() as u32).to_le_bytes());
-            h.update(key.as_bytes());
-            h.update(content.as_bytes());
-            h.update(&i.to_le_bytes());
-            let nonce: [u8; 24] = h.finalize().as_bytes()[..24].try_into().expect("24 bytes");
-            let aad = Self::aad(key, i, i + 1 == segments);
-            let sealed = self
-                .aead
-                .encrypt(XNonce::from_slice(&nonce), Payload { msg: &plain[start..end], aad: &aad })
-                .expect("encryption of an in-memory buffer cannot fail");
-            out.extend_from_slice(&nonce);
-            out.extend_from_slice(&sealed);
+        let mut out = vec![0u8; sealed_len(plain.len() as u64) as usize];
+        let step = (SEGMENT + OVERHEAD) as usize;
+        if segments < 8 {
+            for (idx, dst) in out.chunks_mut(step).enumerate() {
+                let start = idx * SEGMENT as usize;
+                let end = (start + SEGMENT as usize).min(plain.len());
+                self.seal_segment(key, content, idx as u64, segments, &plain[start..end], dst);
+            }
+            return out;
         }
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+        let segs_per_worker = (segments as usize).div_ceil(workers);
+        std::thread::scope(|s| {
+            for (w, worker_out) in out.chunks_mut(segs_per_worker * step).enumerate() {
+                let base_seg = w * segs_per_worker;
+                s.spawn(move || {
+                    for (local, dst) in worker_out.chunks_mut(step).enumerate() {
+                        let idx = base_seg + local;
+                        let start = idx * SEGMENT as usize;
+                        let end = (start + SEGMENT as usize).min(plain.len());
+                        self.seal_segment(key, content, idx as u64, segments, &plain[start..end], dst);
+                    }
+                });
+            }
+        });
         out
+    }
+
+    fn open_segment(&self, key: &str, part: &[u8], index: u64, final_here: bool, whole: bool) -> Option<Vec<u8>> {
+        if part.len() < OVERHEAD as usize {
+            return None;
+        }
+        let step = (SEGMENT + OVERHEAD) as usize;
+        let (nonce, body) = part.split_at(24);
+        // a full-size final segment of a range read may or may not be the object's last
+        let candidates: &[bool] = match (final_here, whole, part.len() == step) {
+            (false, _, _) => &[false],
+            (true, true, _) | (true, false, false) => &[true],
+            (true, false, true) => &[false, true],
+        };
+        candidates.iter().find_map(|last| {
+            Self::with_aad(key, index, *last, |aad| {
+                self.aead.decrypt(XNonce::from_slice(nonce), Payload { msg: body, aad }).ok()
+            })
+        })
     }
 
     /// Open consecutive segments starting at segment `first`. With `whole`, the data must end with the
@@ -141,28 +198,46 @@ impl Keys {
                 "{key} could not be decrypted: it was damaged, or it was written with another account's key"
             ))
         };
+        if sealed.is_empty() {
+            return Err(damaged());
+        }
         let step = (SEGMENT + OVERHEAD) as usize;
         let count = sealed.len().div_ceil(step).max(1);
-        let mut out = Vec::with_capacity(sealed.len());
-        for j in 0..count {
-            let part = &sealed[(j * step).min(sealed.len())..((j + 1) * step).min(sealed.len())];
-            if part.len() < OVERHEAD as usize {
-                return Err(damaged());
+        let plain_cap = sealed.len().saturating_sub(count * OVERHEAD as usize);
+        if count < 8 {
+            let mut out = Vec::with_capacity(plain_cap);
+            for (j, part) in sealed.chunks(step).enumerate() {
+                let opened =
+                    self.open_segment(key, part, first + j as u64, j + 1 == count, whole).ok_or_else(damaged)?;
+                out.extend_from_slice(&opened);
             }
-            let (nonce, body) = part.split_at(24);
-            let index = first + j as u64;
-            let final_here = j + 1 == count;
-            // a full-size final segment of a range read may or may not be the object's last
-            let candidates: &[bool] = match (final_here, whole, part.len() == step) {
-                (false, _, _) => &[false],
-                (true, true, _) | (true, false, false) => &[true],
-                (true, false, true) => &[false, true],
-            };
-            let opened = candidates.iter().find_map(|last| {
-                let aad = Self::aad(key, index, *last);
-                self.aead.decrypt(XNonce::from_slice(nonce), Payload { msg: body, aad: &aad }).ok()
-            });
-            out.extend_from_slice(&opened.ok_or_else(damaged)?);
+            return Ok(out);
+        }
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+        let segs_per_worker = count.div_ceil(workers);
+        let parts: Vec<Option<Vec<u8>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = sealed
+                .chunks(segs_per_worker * step)
+                .enumerate()
+                .map(|(w, chunk)| {
+                    let base_j = w * segs_per_worker;
+                    s.spawn(move || {
+                        let sub_count = chunk.len().div_ceil(step);
+                        let mut sub = Vec::with_capacity(chunk.len().saturating_sub(sub_count * OVERHEAD as usize));
+                        for (local, part) in chunk.chunks(step).enumerate() {
+                            let j = base_j + local;
+                            let opened = self.open_segment(key, part, first + j as u64, j + 1 == count, whole)?;
+                            sub.extend_from_slice(&opened);
+                        }
+                        Some(sub)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+        });
+        let mut out = Vec::with_capacity(plain_cap);
+        for p in parts {
+            out.extend_from_slice(&p.ok_or_else(damaged)?);
         }
         Ok(out)
     }
@@ -172,8 +247,9 @@ impl Keys {
 pub struct EncryptedStorage {
     inner: Arc<dyn Storage>,
     keys: Keys,
-    /// Stored sizes seen (listings, `stat`, uploads), so that a range read needs no extra request.
-    sizes: Mutex<HashMap<String, u64>>,
+    /// `(stored_size, confirmed)` seen from listings, `stat`, uploads, or advisory DB hints (`confirmed = false`),
+    /// so that a range read needs no extra `HEAD` request while self-healing if a hint is ever stale.
+    sizes: Mutex<HashMap<String, (u64, bool)>>,
 }
 
 impl EncryptedStorage {
@@ -181,13 +257,13 @@ impl EncryptedStorage {
         EncryptedStorage { inner, keys: Keys::new(master), sizes: Mutex::new(HashMap::new()) }
     }
 
-    fn remember(&self, key: &str, stored: Option<u64>) {
+    fn remember(&self, key: &str, stored: Option<(u64, bool)>) {
         let mut s = self.sizes.lock();
         if s.len() > 200_000 {
             s.clear();
         }
         match stored {
-            Some(n) => s.insert(key.to_string(), n),
+            Some(entry) => s.insert(key.to_string(), entry),
             None => s.remove(key),
         };
     }
@@ -196,20 +272,45 @@ impl EncryptedStorage {
     /// encrypted bytes).
     fn plain_info(&self, mut info: ObjectInfo) -> ObjectInfo {
         if !info.is_dir {
-            self.remember(&info.key, Some(info.size));
+            self.remember(&info.key, Some((info.size, true)));
             info.size = plain_len(info.size).unwrap_or(0);
             info.checksums = Checksums::default();
         }
         info
     }
 
-    fn stored_size(&self, key: &str, ctx: &OpCtx) -> StorageResult<u64> {
-        if let Some(n) = self.sizes.lock().get(key).copied() {
-            return Ok(n);
+    fn stored_size(&self, key: &str, ctx: &OpCtx) -> StorageResult<(u64, bool)> {
+        if let Some(entry) = self.sizes.lock().get(key).copied() {
+            return Ok(entry);
         }
         let info = self.inner.stat(key, ctx)?.ok_or_else(|| StorageError::NotFound(key.to_string()))?;
-        self.remember(key, Some(info.size));
-        Ok(info.size)
+        self.remember(key, Some((info.size, true)));
+        Ok((info.size, true))
+    }
+
+    fn get_range_with_size(&self, key: &str, start: u64, len: u64, stored: u64, ctx: &OpCtx) -> StorageResult<Vec<u8>> {
+        let plain = plain_len(stored).ok_or_else(|| StorageError::Corrupt(format!("{key} has an impossible size")))?;
+        if start + len > plain {
+            return Err(StorageError::Other(format!("range outside object {key}")));
+        }
+        let first = start / SEGMENT;
+        let last = (start + len - 1) / SEGMENT;
+        let step = SEGMENT + OVERHEAD;
+        let from = first * step;
+        let to = ((last + 1) * step).min(stored);
+        let mut sealed = Vec::with_capacity((to - from) as usize);
+        self.inner.get(key, Some((from, to - from)), ctx)?.read_to_end(&mut sealed).map_err(StorageError::io)?;
+        if sealed.len() as u64 != to - from {
+            return Err(StorageError::Corrupt(format!("{key}: short read")));
+        }
+        let mut plain_part = self.keys.open(key, &sealed, first, to == stored)?;
+        let skip = (start - first * SEGMENT) as usize;
+        let want = len as usize;
+        if skip > 0 {
+            plain_part.copy_within(skip..skip + want, 0);
+        }
+        plain_part.truncate(want);
+        Ok(plain_part)
     }
 }
 
@@ -242,33 +343,24 @@ impl Storage for EncryptedStorage {
             None => {
                 let mut sealed = Vec::new();
                 self.inner.get(key, None, ctx)?.read_to_end(&mut sealed).map_err(StorageError::io)?;
-                self.remember(key, Some(sealed.len() as u64));
+                self.remember(key, Some((sealed.len() as u64, true)));
                 Ok(Box::new(std::io::Cursor::new(self.keys.open(key, &sealed, 0, true)?)))
             }
             Some((_, 0)) => Ok(Box::new(std::io::empty())),
             Some((start, len)) => {
-                let stored = self.stored_size(key, ctx)?;
-                let plain =
-                    plain_len(stored).ok_or_else(|| StorageError::Corrupt(format!("{key} has an impossible size")))?;
-                if start + len > plain {
-                    return Err(StorageError::Other(format!("range outside object {key}")));
+                let (stored, confirmed) = self.stored_size(key, ctx)?;
+                match self.get_range_with_size(key, start, len, stored, ctx) {
+                    Ok(slice) => Ok(Box::new(std::io::Cursor::new(slice))),
+                    Err(StorageError::Cancelled) => Err(StorageError::Cancelled),
+                    Err(_) if !confirmed => {
+                        // Evict stale advisory size hint, fetch authoritative size via `stat`, and retry once.
+                        self.remember(key, None);
+                        let (real_stored, _) = self.stored_size(key, ctx)?;
+                        let slice = self.get_range_with_size(key, start, len, real_stored, ctx)?;
+                        Ok(Box::new(std::io::Cursor::new(slice)))
+                    }
+                    Err(e) => Err(e),
                 }
-                let first = start / SEGMENT;
-                let last = (start + len - 1) / SEGMENT;
-                let step = SEGMENT + OVERHEAD;
-                let from = first * step;
-                let to = ((last + 1) * step).min(stored);
-                let mut sealed = Vec::with_capacity((to - from) as usize);
-                self.inner
-                    .get(key, Some((from, to - from)), ctx)?
-                    .read_to_end(&mut sealed)
-                    .map_err(StorageError::io)?;
-                if sealed.len() as u64 != to - from {
-                    return Err(StorageError::Corrupt(format!("{key}: short read")));
-                }
-                let plain_part = self.keys.open(key, &sealed, first, to == stored)?;
-                let skip = (start - first * SEGMENT) as usize;
-                Ok(Box::new(std::io::Cursor::new(plain_part[skip..skip + len as usize].to_vec())))
             }
         }
     }
@@ -283,8 +375,8 @@ impl Storage for EncryptedStorage {
     }
 
     fn put(&self, key: &str, src: PutSource<'_>, opts: &PutOptions, ctx: &OpCtx) -> StorageResult<ObjectInfo> {
-        let plain: Vec<u8> = match &src {
-            PutSource::Bytes(b) => b.to_vec(),
+        let plain: Cow<'_, [u8]> = match &src {
+            PutSource::Bytes(b) => Cow::Borrowed(b),
             PutSource::File { path, len } => {
                 let mut v = Vec::with_capacity(*len as usize);
                 std::fs::File::open(path)?.take(len + 1).read_to_end(&mut v)?;
@@ -294,7 +386,7 @@ impl Storage for EncryptedStorage {
                         v.len()
                     )));
                 }
-                v
+                Cow::Owned(v)
             }
         };
         if let Some(d) = &opts.digest
@@ -322,6 +414,15 @@ impl Storage for EncryptedStorage {
 
     fn quota(&self, ctx: &OpCtx) -> StorageResult<Option<Quota>> {
         self.inner.quota(ctx)
+    }
+
+    fn hint_plain_size(&self, key: &str, plain_size: u64) {
+        if plain_size == 0 {
+            return;
+        }
+        if !self.sizes.lock().contains_key(key) {
+            self.remember(key, Some((sealed_len(plain_size), false)));
+        }
     }
 }
 
@@ -367,5 +468,53 @@ mod tests {
             k.open("packs/a", &a[step..2 * step], 1, false).unwrap(),
             &data[SEGMENT as usize..2 * SEGMENT as usize]
         );
+        // parallel path (>= 8 segments) produces deterministic bytes and detects tampering in any worker slice
+        let big: Vec<u8> = (0..(19 * SEGMENT + 321)).map(|i| (i % 253) as u8).collect();
+        let big_sealed = k.seal("packs/big", &big);
+        assert_eq!(big_sealed, k.seal("packs/big", &big), "parallel seal is deterministic");
+        assert_eq!(k.open("packs/big", &big_sealed, 0, true).unwrap(), big);
+        let mut tampered = big_sealed.clone();
+        tampered[15 * step + 50] ^= 0x80;
+        assert!(k.open("packs/big", &tampered, 0, true).is_err());
+        assert!(k.open("packs/empty", &[], 0, true).is_err());
+    }
+
+    #[test]
+    fn hint_plain_size_avoids_stat_on_range_reads() {
+        use packsync_core::storage_local::LocalDirStorage;
+        use packsync_core::storage_meter::MeteredStorage;
+
+        let d = tempfile::tempdir().unwrap();
+        let key_master = MasterKey::from_bytes([9; 32]);
+        let local = Arc::new(LocalDirStorage::new(d.path()).unwrap());
+        let plain: Vec<u8> = (0..(2 * SEGMENT + 123)).map(|i| (i % 251) as u8).collect();
+        let ctx = OpCtx::detached();
+
+        let writer = EncryptedStorage::new(local.clone(), &key_master);
+        writer.put("packs/test.pack", PutSource::Bytes(&plain), &PutOptions::create_only(None), &ctx).unwrap();
+
+        let (metered, meter) = MeteredStorage::new(local);
+        let reader = EncryptedStorage::new(metered, &key_master);
+        let before = meter.snapshot();
+        reader.hint_plain_size("packs/test.pack", plain.len() as u64);
+        let mut slice = Vec::new();
+        reader.get("packs/test.pack", Some((SEGMENT + 10, 500)), &ctx).unwrap().read_to_end(&mut slice).unwrap();
+        let delta = meter.snapshot().since(&before);
+        assert_eq!(delta.stats, 0, "hinted range read must not issue a stat call: {delta:?}");
+        assert_eq!(slice, &plain[SEGMENT as usize + 10..SEGMENT as usize + 510]);
+
+        // A wrong advisory hint self-heals via a single fallback `stat` instead of failing decryption.
+        let reader_stale = EncryptedStorage::new(
+            MeteredStorage::new(Arc::new(LocalDirStorage::new(d.path()).unwrap())).0,
+            &key_master,
+        );
+        reader_stale.hint_plain_size("packs/test.pack", plain.len() as u64 + 3 * SEGMENT);
+        let mut recovered = Vec::new();
+        reader_stale
+            .get("packs/test.pack", Some((2 * SEGMENT + 10, 100)), &ctx)
+            .unwrap()
+            .read_to_end(&mut recovered)
+            .unwrap();
+        assert_eq!(recovered, &plain[2 * SEGMENT as usize + 10..2 * SEGMENT as usize + 110]);
     }
 }

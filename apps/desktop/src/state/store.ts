@@ -67,6 +67,20 @@ export interface StoreOptions {
 
 const FINISHED = (j: JobInfo) => j.state !== "running";
 
+/** Read-only query jobs must not bump instance revisions or trigger refreshes (prevents `RulesTab` refetch loops). */
+const READ_ONLY_JOBS = new Set<string>([
+  "rules.show",
+  "rules.explain",
+  "instance.changes",
+  "conflict.show",
+  "restore.preview",
+  "instances.preview",
+  "cloud.instances",
+  "diagnostics.report",
+  "storage.test",
+  "gc.plan",
+]);
+
 /**
  * Everything the screens read. It holds the last known state of the application layer, keeps it fresh
  * from the event stream (and a slow poll for changes made by other processes) and turns long
@@ -246,10 +260,11 @@ export class AppStore {
       case "progress": {
         const { type: _t, ...p } = ev;
         const before = p.job ? this.state.progress[p.job]?.phase : undefined;
+        const method = p.job ? this.state.jobs[p.job]?.method : undefined;
         if (p.job) this.set((s) => ({ progress: { ...s.progress, [p.job as string]: p } }));
         // a job moving on (saved → uploading → published) changes what the instance shows: re-read it now
         // instead of when the job ends, so a long upload is not shown as "ready" meanwhile
-        if (p.instance && before !== undefined && before !== p.phase) {
+        if (p.instance && before !== undefined && before !== p.phase && (!method || !READ_ONLY_JOBS.has(method))) {
           this.bump(p.instance);
           this.scheduleRefresh();
         }
@@ -268,8 +283,10 @@ export class AppStore {
         });
         if (FINISHED(job)) {
           this.settle(job);
-          if (job.instance) this.bump(job.instance);
-          this.scheduleRefresh();
+          if (!READ_ONLY_JOBS.has(job.method)) {
+            if (job.instance) this.bump(job.instance);
+            this.scheduleRefresh();
+          }
         }
         break;
       }

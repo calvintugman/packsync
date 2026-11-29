@@ -448,6 +448,8 @@ impl Engine {
     /// repeatedly; resumes after crashes and honours persisted retry backoff unless `force`.
     pub fn upload_pending(&self, id: InstanceId, force: bool, ctx: &OpCtx) -> Result<UploadSummary> {
         // One saved version, a child of the HEAD this computer last saw: the HEAD pointer fast path.
+        // (`publish_fast` defers to the full path whenever any staged pack has a recorded failure backoff,
+        // and explicit `force` uploads take the full completeness-checking path.)
         if !force && self.head_pointer_remote().is_some() {
             let order = Graph::load(&self.db, id)?.unpublished_in_order();
             if let [sid] = order[..]
@@ -455,6 +457,7 @@ impl Engine {
                     self.try_fast_sync(id, &SnapshotResult::Created { id: sid }, ctx)?
             {
                 let bytes = report.as_ref().map(|r| r.bytes_uploaded).unwrap_or(0);
+                self.refresh_companion_status(id);
                 return Ok(UploadSummary {
                     snapshots: report.into_iter().collect(),
                     bytes_uploaded: bytes,
@@ -471,6 +474,7 @@ impl Engine {
             tracing::info!(target: "packsync_core", "HEAD pointer not updated: {e}");
             let _ = self.set_known_head(id, None);
         }
+        self.refresh_companion_status(id);
         Ok(summary)
     }
 
@@ -526,6 +530,7 @@ impl Engine {
             summary.snapshots.push(rep);
         }
         up.confirm_visibility(id, ctx)?;
+        let _ = self.clear_session_checkpoint_indexes(id);
         Ok(summary)
     }
 
@@ -554,6 +559,7 @@ impl Engine {
             tracing::info!(target: "packsync_core", "HEAD pointer not updated: {e}");
             let _ = self.set_known_head(id, None);
         }
+        self.refresh_companion_status(id);
         Ok(rep)
     }
 
@@ -695,26 +701,74 @@ impl Engine {
         }))
     }
 
+    /// Prove from an already-scanned `LocalState` that the instance still matches its base snapshot,
+    /// avoiding a second full disk walk under lock during fast-forward. Returns `false` if unsure so the
+    /// caller falls back to `own_changes` (which handles launcher-maintained files and rule changes).
+    fn prove_clean_against_base(
+        &self,
+        inst: &InstanceRow,
+        target: &Manifest,
+        local: &crate::restore::LocalState,
+        ctx: &OpCtx,
+    ) -> bool {
+        if inst.pending_rules.is_some() || inst.rule_decisions.is_some() || !local.not_synced_here.is_empty() {
+            return false;
+        }
+        let Some(base_id) = inst.base_snapshot else {
+            return false;
+        };
+        let Ok(base) = self.manifest_shared(inst.id, base_id, ctx) else {
+            return false;
+        };
+        if base.rules.hash != target.rules.hash {
+            return false;
+        }
+        let mut base_files = 0usize;
+        let mut base_dirs: HashSet<&str> = HashSet::new();
+        for e in &base.entries {
+            if e.is_file() {
+                base_files += 1;
+                let Some(lf) = local.files.get(&e.p) else {
+                    return false;
+                };
+                let Some(expected) = e.h else {
+                    return false;
+                };
+                if lf.content.hash != expected || lf.content.size != e.s || lf.mixed != e.mx {
+                    return false;
+                }
+            } else {
+                base_dirs.insert(e.p.as_str());
+            }
+        }
+        local.files.len() == base_files
+            && local.empty_dirs.len() == base_dirs.len()
+            && local.empty_dirs.iter().all(|d| base_dirs.contains(d.as_str()))
+    }
+
     fn apply_fast_forward(&self, inst: &InstanceRow, to: SnapshotId, ctx: &OpCtx) -> Result<ReconcileReport> {
         let remote = self.remote()?;
         let target = self.manifest(inst.id, to, ctx)?;
         self.learn_new_blobs(inst, to, &remote, ctx)?;
         let _lock = self.lock(inst.id, "fast-forward")?;
         self.ensure_idle(inst)?;
-        // Under the lock, prove again that nothing changed locally (a session may have ended meanwhile).
-        let pending = self.own_changes(inst, ctx)?;
-        if pending.dirty {
-            return self.report_conflict(
-                inst,
-                crate::graph::ConflictKind::Diverged,
-                inst.base_snapshot,
-                true,
-                vec![to],
-                ctx,
-            );
-        }
         let fresh = self.instance(inst.id)?;
         let (policies, local) = self.restore_scan(&fresh, &target, ctx)?;
+        // Under the lock, prove that nothing changed locally since base (using `local`, or falling back
+        // to `own_changes` if anything differs so self-maintained launcher files/rules are handled).
+        if !self.prove_clean_against_base(&fresh, &target, &local, ctx) {
+            let pending = self.own_changes(&fresh, ctx)?;
+            if pending.dirty {
+                return self.report_conflict(
+                    &fresh,
+                    crate::graph::ConflictKind::Diverged,
+                    fresh.base_snapshot,
+                    true,
+                    vec![to],
+                    ctx,
+                );
+            }
+        }
         let idle = || self.ensure_idle(&fresh);
         let restore_cfg = self.restore_cfg();
         let env =
@@ -734,6 +788,7 @@ impl Engine {
             ctx,
         )?;
         self.db.instance_update(inst.id, |r| r.last_synced_ms = Some(crate::db::now_ms()))?;
+        self.write_companion_status_idle(inst.id);
         ctx.note(Phase::Reconcile, Level::Info, format!("updated to snapshot {} from the cloud", to.short()));
         let changes = match fresh.base_snapshot.map(|b| self.manifest_shared(inst.id, b, ctx)) {
             Some(Ok(before)) => crate::manifest::change_summary(&before, &target, &fresh.game_root),
@@ -881,6 +936,11 @@ impl Engine {
         self.remote().ok().filter(|r| r.storage.capabilities().conditional_write)
     }
 
+    /// Whether the connected storage supports the atomic HEAD pointer fast path (R2/S3).
+    pub fn supports_head_pointer(&self) -> bool {
+        self.head_pointer_remote().is_some()
+    }
+
     fn new_head_pointer(
         &self,
         id: InstanceId,
@@ -1017,7 +1077,12 @@ impl Engine {
                     Err(e) => return Err(e),
                 };
                 ctx.mark("fast path: move HEAD");
-                let new_index = report.as_ref().and_then(|r| r.index).into_iter().collect();
+                let mut new_index = self.session_checkpoint_indexes(id)?;
+                if let Some(ix) = report.as_ref().and_then(|r| r.index)
+                    && !new_index.contains(&ix)
+                {
+                    new_index.push(ix);
+                }
                 let p = self.new_head_pointer(id, *sid, Some(known.snapshot), new_index);
                 match remote.swap_head_pointer(&p, Some(known.version), ctx)? {
                     Some(v) => {
@@ -1025,6 +1090,7 @@ impl Engine {
                         self.db.snapshot_set_state(id, *sid, SnapshotState::Visible)?;
                         let _ = std::fs::remove_dir_all(snapshot::snapshot_staging_dir(&self.cfg.state_dir, *sid));
                         self.db.staged_remove_snapshot(*sid)?;
+                        let _ = self.clear_session_checkpoint_indexes(id);
                         self.db.count_publication(id, crate::upload::FULL_CHECK_EVERY)?;
                         self.set_known_head(id, Some(&KnownHead { snapshot: *sid, version: v }))?;
                         let pid = remote.provider_id();
@@ -1032,6 +1098,7 @@ impl Engine {
                             r.last_synced_ms = Some(crate::db::now_ms());
                             r.provider_id = Some(pid);
                         })?;
+                        self.refresh_companion_status(id);
                         Ok(Some((
                             ReconcileReport::LocalAhead { snapshots: vec![*sid], uploaded: true, upload_error: None },
                             report.map(|mut r| {
@@ -1076,6 +1143,45 @@ impl Engine {
         }
     }
 
+    /// Lightweight single-GET check used by the desktop background sync loop.
+    ///
+    /// Unlike [`Self::cloud_unchanged`], this never lists commits (`list_commits` counts as a write op on
+    /// hosted R2) and distinguishes "no HEAD pointer / unknown" from "HEAD genuinely moved on another PC",
+    /// preventing idle instances without a cached `known_head` (or after a cleanup) from triggering full
+    /// reconciles on every timer tick.
+    pub fn poll_remote_head(&self, id: InstanceId, ctx: &OpCtx) -> Result<BackgroundHeadPoll> {
+        let Some(remote) = self.head_pointer_remote() else { return Ok(BackgroundHeadPoll::Unknown) };
+        let inst = self.instance(id)?;
+        if inst.state != InstanceState::Ok {
+            return Ok(BackgroundHeadPoll::Unknown);
+        }
+        let Some(base) = inst.base_snapshot else { return Ok(BackgroundHeadPoll::Unknown) };
+        self.guard_provider(&inst)?;
+        let Some((p, v)) = remote.get_head_pointer(id, ctx)? else {
+            return Ok(BackgroundHeadPoll::Unknown);
+        };
+        let _ = self.note_cleanup(&p)?;
+        if p.snapshot == base && p.forks.is_empty() {
+            self.bg_polled_head.lock().remove(&id);
+            if self.known_head(id)?.as_ref().map(|k| (&k.snapshot, &k.version)) != Some((&base, &v))
+                && self
+                    .db
+                    .snapshot_get(id, base)?
+                    .is_some_and(|r| r.kind == crate::manifest::SnapshotKind::Normal && r.state.is_in_cloud())
+            {
+                let _ = self.set_known_head(id, Some(&KnownHead { snapshot: base, version: v }));
+            }
+            Ok(BackgroundHeadPoll::Unchanged)
+        } else {
+            let mut seen = self.bg_polled_head.lock();
+            if seen.get(&id).is_some_and(|(prev_base, prev_v)| *prev_base == base && prev_v == &v) {
+                return Ok(BackgroundHeadPoll::Unknown);
+            }
+            seen.insert(id, (base, v));
+            Ok(BackgroundHeadPoll::Moved)
+        }
+    }
+
     /// Before a fast-forward to `to`: learn where its new data lives. When the HEAD pointer says `to` was
     /// published on top of this computer's base and names the index uploaded with it, that one index is
     /// all that is new (everything older this computer already knows): read it instead of listing every
@@ -1106,10 +1212,8 @@ impl Engine {
                     Err(e) if e.is_cancelled() => return Err(e),
                     Err(_) => return remote.sync_index_cache(ctx).map(|_| ()),
                 };
-                for pk in &doc.packs {
-                    self.db.pack_put(pk.id, pk.size, None, None)?;
-                    self.db.blobs_put(pk.id, &pk.blobs)?;
-                }
+                self.db.packs_put_many(doc.packs.iter().map(|pk| (pk.id, pk.size, None, None)))?;
+                self.db.blobs_put_packs(doc.packs.iter().map(|pk| (pk.id, pk.blobs.as_slice())))?;
                 self.db.index_mark_seen(*ix)?;
             }
             return Ok(());
@@ -1262,9 +1366,12 @@ impl Engine {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
-        let mut rows = Vec::with_capacity(m.entries.len());
-        for e in m.entries.iter().filter(|e| e.is_file()) {
-            let Ok(st) = crate::fsutil::stat_nofollow(&root.join(&e.p)) else { continue };
+        let files: Vec<&crate::manifest::Entry> = m.entries.iter().filter(|e| e.is_file()).collect();
+        let abs_paths: Vec<std::path::PathBuf> = files.iter().map(|e| crate::journal::live_path(root, &e.p)).collect();
+        let stats = crate::fsutil::stat_many_nofollow(&abs_paths, self.cfg.snapshot.scan.threads);
+        let mut rows = Vec::with_capacity(files.len());
+        for (e, st) in files.into_iter().zip(stats) {
+            let Some(st) = st else { continue };
             if st.kind != crate::fsutil::FileKind::File {
                 continue;
             }
@@ -1312,6 +1419,7 @@ impl Engine {
         let mut checked_packs: HashSet<crate::hash::Hash> = HashSet::new();
         let known_sizes = self.db.packs_known()?;
         // Existence of the packs behind a set of blobs (strongly consistent `stat`, not a listing).
+        let check_conc = remote.storage.capabilities().recommended_concurrency.clamp(2, 16);
         let check_packs = |blobs: &HashSet<crate::hash::Hash>,
                            rep: &mut RemoteVerifyReport,
                            missing: &mut HashSet<crate::hash::Hash>,
@@ -1326,11 +1434,9 @@ impl Engine {
                     None => rep.unlisted_blobs.push(b.to_hex()),
                 }
             }
-            for p in &packs {
-                if !checked.insert(*p) {
-                    continue;
-                }
-                match remote.stat_pack(*p, ctx)? {
+            let to_check: Vec<crate::hash::Hash> = packs.iter().copied().filter(|p| checked.insert(*p)).collect();
+            for (p, res) in to_check.iter().zip(remote.stat_packs(&to_check, check_conc, ctx)?) {
+                match res {
                     Some(info) if known_sizes.get(p).is_none_or(|s| *s == info.size) => {}
                     _ => {
                         missing.insert(*p);
@@ -1355,17 +1461,28 @@ impl Engine {
             }
         }
         let root_packs = check_packs(&blobs, &mut rep, &mut missing_packs, &mut checked_packs)?;
-        // 2. chunk lists, read only from packs that exist
-        let mut chunk_blobs: HashSet<crate::hash::Hash> = HashSet::new();
+        // 2. chunk lists, read only from packs that exist (batched in parallel)
+        let mut readable_recipes: Vec<(&crate::manifest::Entry, crate::hash::Hash)> = vec![];
         for (e, r) in recipes {
             match self.db.blob_lookup(r)? {
-                Some((p, _)) if !missing_packs.contains(&p) => {
-                    match remote.read_blob(r, ctx).and_then(|b| crate::manifest::Recipe::decode(&b, e.s)) {
-                        Ok(rc) => chunk_blobs.extend(rc.chunks.iter().map(|c| c.0)),
-                        Err(err) => rep.damaged_blobs.push(format!("recipe of {}: {err}", e.p)),
-                    }
-                }
+                Some((p, _)) if !missing_packs.contains(&p) => readable_recipes.push((e, r)),
                 _ => rep.damaged_blobs.push(format!("recipe of {} cannot be read (its pack is missing)", e.p)),
+            }
+        }
+        let mut chunk_blobs: HashSet<crate::hash::Hash> = HashSet::new();
+        if !readable_recipes.is_empty() {
+            let hashes: Vec<_> = readable_recipes.iter().map(|(_, r)| *r).collect();
+            let fetched = remote.read_blobs(&hashes, check_conc, ctx)?;
+            for (e, r) in readable_recipes {
+                let decoded = match fetched.get(&r) {
+                    Some(Ok(b)) => crate::manifest::Recipe::decode(b, e.s),
+                    Some(Err(err)) => Err(Error::Corrupt(err.to_string())),
+                    None => Err(Error::Corrupt("recipe was not returned".into())),
+                };
+                match decoded {
+                    Ok(rc) => chunk_blobs.extend(rc.chunks.iter().map(|c| c.0)),
+                    Err(err) => rep.damaged_blobs.push(format!("recipe of {}: {err}", e.p)),
+                }
             }
         }
         check_packs(&chunk_blobs, &mut rep, &mut missing_packs, &mut checked_packs)?;

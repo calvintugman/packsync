@@ -89,4 +89,22 @@ describe("Dialog", () => {
     await u.tab({ shift: true });
     expect(screen.getByRole("button", { name: "Confirm" })).toHaveFocus();
   });
+
+  it("portals outside transformed/clipped card ancestors and locks body scroll", () => {
+    const { unmount } = render(
+      <article className="card instance-card" style={{ overflow: "hidden", transform: "translateY(-2px)" }}>
+        <Dialog title="Inside card" onClose={() => {}}>
+          <p>Body</p>
+        </Dialog>
+      </article>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Inside card" });
+    const overlay = dialog.parentElement!;
+    expect(overlay).toHaveClass("overlay");
+    expect(overlay.parentElement).toBe(document.body);
+    expect(document.querySelector("article .overlay")).toBeNull();
+    expect(document.body.style.overflow).toBe("hidden");
+    unmount();
+    expect(document.body.style.overflow).toBe("");
+  });
 });

@@ -253,7 +253,7 @@ pub fn disable(cx: &Cx, a: InstanceArg) -> Result<()> {
     {
         return Err(Error::Cancelled);
     }
-    cx.app.engine().disable_sync(id)?;
+    cx.app.disable_sync(id)?;
     cx.out.emit(&serde_json::json!({ "instance": id, "sync_enabled": false }), |w| {
         writeln!(w, "Sync is off for {}.", inst.name)
     })

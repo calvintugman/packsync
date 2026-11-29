@@ -222,7 +222,7 @@ fn hooks_own_the_sync_when_the_game_is_started_from_the_launcher() {
     assert!(status.success());
     // …and Prism runs the post-exit command
     let post = a.app.hook_post_exit(inst, &a.ctx());
-    let HookOutcome::Proceed { messages, upload } = post else { panic!("{post:?}") };
+    let HookOutcome::Proceed { messages, upload, .. } = post else { panic!("{post:?}") };
     assert_eq!(upload, Some(inst), "{messages:?}");
     assert!(a.app.engine().db().sessions_open(inst).unwrap().is_empty());
     let row = a.app.engine().instance(inst).unwrap();
@@ -543,4 +543,165 @@ fn prism_rewriting_its_cached_component_fields_is_not_a_conflict() {
 
 fn stats_of_path(d: &Device, root: &std::path::Path) -> std::path::PathBuf {
     d.game_file(root, STATS)
+}
+
+#[test]
+fn fresh_clean_signal_closes_cleanly_before_new_launch() {
+    use packsync_core::engine::BeginSession;
+    let w = World::new();
+    let a = w.device("desktop");
+    let (inst, root) = a.new_synced_instance("Pack One");
+    let begun = a
+        .app
+        .engine()
+        .begin_session(
+            inst,
+            BeginSession { owner: SessionOwner::App, token: "app-recent".into(), offline: false },
+            &a.ctx(),
+        )
+        .unwrap();
+    std::fs::OpenOptions::new().append(true).open(a.game_file(&root, STATS)).unwrap().write_all(b"+fresh").unwrap();
+    // Simulate app exiting without collecting the clean-exit signal written by the post-exit hook (<60s old).
+    let _ = a.app.hook_post_exit(inst, &a.ctx());
+    let signal = a.base.join("app/state/signals").join(format!("{}.clean", begun.session));
+    assert!(signal.exists());
+    // Launching again right away via Prism or PackSync must close that session as clean (not quarantine as a crash).
+    assert!(matches!(a.app.hook_pre_launch(inst, &a.ctx()), HookOutcome::Proceed { .. }));
+    assert_eq!(a.app.engine().instance(inst).unwrap().state, InstanceState::Ok);
+    let _ = a.app.hook_post_exit(inst, &a.ctx());
+}
+
+#[test]
+fn hooks_report_accurate_background_flags() {
+    use packsync_core::engine::BeginSession;
+    let w = World::new();
+    let a = w.device("desktop");
+    let (inst, root) = a.new_synced_instance("Pack One");
+
+    // Unregistered instance never spawns background helpers.
+    let unknown_id = packsync_core::ids::InstanceId::new();
+    assert!(matches!(
+        a.app.hook_pre_launch(unknown_id, &a.ctx()),
+        HookOutcome::Proceed { upload: None, session_opened: false, background: false, .. }
+    ));
+
+    // App-owned session tells hooks to stand aside with background=false.
+    let begun = a
+        .app
+        .engine()
+        .begin_session(
+            inst,
+            BeginSession { owner: SessionOwner::App, token: "app-own".into(), offline: false },
+            &a.ctx(),
+        )
+        .unwrap();
+    assert!(matches!(
+        a.app.hook_pre_launch(inst, &a.ctx()),
+        HookOutcome::Proceed { upload: None, session_opened: false, background: false, .. }
+    ));
+    assert!(matches!(
+        a.app.hook_post_exit(inst, &a.ctx()),
+        HookOutcome::Proceed { upload: None, session_opened: false, background: false, .. }
+    ));
+    a.app
+        .engine()
+        .end_session(
+            begun.session,
+            packsync_core::engine::ExitInfo { exit_code: Some(0), clean_signal: true },
+            false,
+            &a.ctx(),
+        )
+        .unwrap();
+
+    // Online hook-owned session requests background=true on both pre-launch (lease) and post-exit (lease/upload).
+    assert!(matches!(
+        a.app.hook_pre_launch(inst, &a.ctx()),
+        HookOutcome::Proceed { upload: None, session_opened: true, background: true, .. }
+    ));
+    std::fs::OpenOptions::new().append(true).open(a.game_file(&root, STATS)).unwrap().write_all(b"+hook").unwrap();
+    assert!(matches!(
+        a.app.hook_post_exit(inst, &a.ctx()),
+        HookOutcome::Proceed { upload: Some(u), session_opened: false, background: true, .. } if u == inst
+    ));
+}
+
+#[test]
+fn disable_sync_removes_installed_hooks_when_launcher_is_closed() {
+    let w = World::new();
+    let a = w.device("desktop");
+    let (inst, root) = a.new_synced_instance("Pack One");
+    let cli = std::path::Path::new(if cfg!(windows) {
+        r"C:\Program Files\PackSync\packsync.exe"
+    } else {
+        "/opt/packsync/packsync"
+    });
+    let plan = a.app.hooks_plan_install(inst, cli).unwrap();
+    a.app.hooks_apply(inst, &plan).unwrap();
+    assert!(a.app.hooks_state(inst).unwrap().installed);
+
+    a.app.disable_sync(inst).unwrap();
+    let cfg = std::fs::read_to_string(root.join("instance.cfg")).unwrap();
+    assert!(!cfg.contains("PreLaunchCommand"), "{cfg}");
+    assert!(!cfg.contains("PostExitCommand"), "{cfg}");
+}
+
+#[test]
+fn background_sync_fast_forwards_silently_when_head_moves_and_skips_unchanged() {
+    use packsync_app::{App, AppOptions, AppPaths};
+    use packsync_core::credentials::MemoryCredentialStore;
+    use packsync_core::progress::OpCtx;
+    use packsync_core::testkit::harness::AtomicCas;
+    use packsync_prism::PrismLauncher;
+    use std::sync::Arc;
+
+    let w = World::new();
+    let open_cas_device = |name: &str| {
+        let base = w.dir.path().join(name);
+        let data_dir = base.join("prism");
+        std::fs::create_dir_all(data_dir.join("instances")).unwrap();
+        let fake = packsync_prism::testkit::FakePrism::install(&base.join("bin"), &data_dir);
+        let prism = PrismLauncher::new().with_data_dirs(vec![data_dir.clone()]).with_executable(fake.exe.clone());
+        let app = App::open(
+            AppPaths::under(&base.join("app")),
+            AppOptions {
+                credentials: Some(Arc::new(MemoryCredentialStore::default())),
+                prism: Some(prism),
+                storage_wrapper: Some(Arc::new(|s| Arc::new(AtomicCas(s)))),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        app.update_settings(|s| s.device_name = Some(name.to_string())).unwrap();
+        app.use_local_storage(&w.cloud).unwrap();
+        (app, data_dir)
+    };
+
+    let (app_a, prism_a) = open_cas_device("desktop");
+    let root_a = packsync_prism::testkit::make_instance(&prism_a, "Pack One", &spec());
+    let out_a = app_a.enable_sync("prism", &root_a, String::new(), &OpCtx::detached()).unwrap();
+    app_a.engine().upload_pending(out_a.instance, false, &OpCtx::detached()).unwrap();
+    app_a.engine().sync_now(out_a.instance, &OpCtx::detached()).unwrap();
+
+    let (app_b, _) = open_cas_device("laptop");
+    let restored_b = app_b.restore_cloud_instance(Default::default(), &OpCtx::detached()).unwrap();
+    app_b.engine().sync_now(out_a.instance, &OpCtx::detached()).unwrap();
+
+    // Cloud unchanged: background_sync_once starts zero jobs.
+    assert!(app_b.background_sync_once().is_empty());
+
+    // Device A publishes an update -> HEAD moves.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(root_a.join(".minecraft").join(STATS))
+        .unwrap()
+        .write_all(b"+bg-sync")
+        .unwrap();
+    app_a.engine().sync_now(out_a.instance, &OpCtx::detached()).unwrap();
+
+    let started = app_b.background_sync_once();
+    assert_eq!(started, vec![out_a.instance]);
+    while app_b.jobs().running() > 0 {
+        tick();
+    }
+    assert!(std::fs::read(restored_b.root.join(".minecraft").join(STATS)).unwrap().ends_with(b"+bg-sync"));
 }

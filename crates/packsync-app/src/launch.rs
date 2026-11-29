@@ -16,7 +16,7 @@ use packsync_core::error::{Error, ErrorCode, Result};
 use packsync_core::ids::{InstanceId, SessionId};
 use packsync_core::launcher::{LaunchRequest, LauncherRef};
 use packsync_core::proc::{find_writers, pid_alive, process_start_ms};
-use packsync_core::progress::{Level, OpCtx, Phase};
+use packsync_core::progress::{CancelToken, Level, NullSink, OpCtx, Phase};
 use serde::{Deserialize, Serialize};
 
 use crate::app::App;
@@ -46,7 +46,7 @@ impl Default for LaunchTiming {
         Self {
             poll: Duration::from_millis(poll_ms),
             start_timeout: Duration::from_secs(15 * 60),
-            exit_grace: Duration::from_secs(30),
+            exit_grace: Duration::from_secs(10),
             signal_wait: Duration::from_secs(15),
         }
     }
@@ -90,12 +90,23 @@ pub enum HookOutcome {
         messages: Vec<String>,
         /// Upload this instance's pending snapshots in the background (post-exit).
         upload: Option<InstanceId>,
+        /// Pre-launch: this hook call opened a hook-owned session (close it if the chained command fails).
+        #[serde(default)]
+        session_opened: bool,
+        /// Whether the CLI should spawn its detached background helper (`hook lease` or `hook finish`).
+        #[serde(default)]
+        background: bool,
     },
     /// Refuse to start the game (non-zero exit from the pre-launch command).
     Block { message: String, exit_code: i32 },
     /// Ask the person first (pre-launch): another computer seems to be playing this instance. The
     /// session is open; if the answer is no, end it (`hook_post_exit`) and refuse the launch.
-    Ask { question: String, messages: Vec<String> },
+    Ask {
+        question: String,
+        messages: Vec<String>,
+        #[serde(default)]
+        offline: bool,
+    },
     /// Pre-launch: this computer and the cloud both changed. Ask which version to play (the other one
     /// is kept in the history): `KeepLocal`, or `KeepCloud { head: cloud_head }`; then run the hook again.
     ChooseVersion { question: String, cloud_head: Option<packsync_core::ids::SnapshotId>, messages: Vec<String> },
@@ -165,8 +176,13 @@ impl App {
 
     /// Sessions whose clean-exit signal arrived but whose owner never collected it (the app was closed
     /// or crashed while the game was running): close them as clean, once the signal is old enough that
-    /// a live app would have taken it. Also forgets old signal files.
+    /// a live app would have taken it (or immediately when the owner exited or before a new launch).
+    /// Also forgets old signal files.
     pub fn close_signalled_sessions(&self, ctx: &OpCtx) -> usize {
+        self.close_signalled_sessions_inner(None, ctx)
+    }
+
+    fn close_signalled_sessions_inner(&self, launching: Option<InstanceId>, ctx: &OpCtx) -> usize {
         let Ok(rd) = std::fs::read_dir(signals_dir(self)) else { return 0 };
         let mut closed = 0;
         for e in rd.flatten() {
@@ -177,9 +193,6 @@ impl App {
             };
             if age > Duration::from_secs(24 * 3600) {
                 let _ = std::fs::remove_file(&path);
-                continue;
-            }
-            if age < Duration::from_secs(60) {
                 continue;
             }
             let Ok(Some(row)) = self.engine().db().session_get(session) else {
@@ -193,6 +206,10 @@ impl App {
             if row.game_pid.is_some_and(|p| pid_alive(p, row.game_start_ms)) {
                 continue;
             }
+            let owner_alive = row.owner_pid.is_some_and(|p| pid_alive(p, row.owner_start_ms));
+            if launching != Some(row.instance_id) && age < Duration::from_secs(60) && owner_alive {
+                continue;
+            }
             if self.engine().end_session(session, ExitInfo { exit_code: None, clean_signal: true }, false, ctx).is_ok()
             {
                 closed += 1;
@@ -200,6 +217,21 @@ impl App {
             }
         }
         closed
+    }
+
+    /// Wait briefly when another short PackSync operation (such as a finishing background reconcile)
+    /// holds the instance lock, so starting the game hands off seamlessly instead of failing with `Busy`.
+    fn retry_while_busy<T>(&self, ctx: &OpCtx, mut op: impl FnMut() -> Result<T>) -> Result<T> {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            match op() {
+                Err(Error::Busy(_)) if Instant::now() < deadline => {
+                    ctx.check()?;
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                other => return other,
+            }
+        }
     }
 
     /// An open session started by the app that still looks active: the hooks must stay out of the way.
@@ -325,14 +357,26 @@ impl App {
             return Ok(out);
         }
 
+        // Preempt any background reconcile for this instance and wait for it to release the instance lock
+        // before running pre-launch recovery.
+        for jid in self.jobs().cancel_matching("instance.reconcile", Some(id)) {
+            let _ = self.jobs().wait(jid, Duration::from_secs(30));
+        }
         // earlier sessions without a live game are over; close them (a crash becomes a quarantined save)
-        self.close_signalled_sessions(ctx);
+        self.close_signalled_sessions_inner(Some(id), ctx);
         engine.recover_before_launch(ctx)?;
         let inst = engine.instance(id)?; // recovery may have changed its state
         // 1. bring this computer up to date (or decide to play offline)
         if !opts.skip_sync {
             ctx.phase(Phase::Launch, "checking the cloud before starting");
-            let (rep, offline) = self.pre_launch_sync(id, ctx, &mut out.warnings)?;
+            let (rep, offline) = self.retry_while_busy(ctx, || {
+                let mut w = Vec::new();
+                let res = self.pre_launch_sync(id, ctx, &mut w);
+                if res.is_ok() {
+                    out.warnings.extend(w);
+                }
+                res
+            })?;
             out.pre_sync = rep;
             out.offline = offline;
         } else {
@@ -342,40 +386,78 @@ impl App {
 
         // 2. open the session (records the base snapshot; refuses when the instance is in use)
         let token = format!("app-{}-{}", id, now_ms());
-        let begun = engine.begin_session(
-            id,
-            BeginSession { owner: SessionOwner::App, token: token.clone(), offline: out.offline },
-            ctx,
-        )?;
+        let begun = self.retry_while_busy(ctx, || {
+            engine.begin_session(
+                id,
+                BeginSession { owner: SessionOwner::App, token: token.clone(), offline: out.offline },
+                ctx,
+            )
+        })?;
         out.session = Some(begun.session);
         out.playing_elsewhere = begun.playing_elsewhere.clone();
         if !begun.playing_elsewhere.is_empty() {
             out.warnings.push(format!("{} appears to be playing this instance right now. If you both play, you will have to choose one version afterwards; nothing is lost.", begun.playing_elsewhere.join(", ")));
         }
+        let pre_sync_tag = out.pre_sync.as_ref().map(|r| {
+            match r {
+                ReconcileReport::UpToDate { .. } => "up_to_date",
+                ReconcileReport::CloudEmpty => "cloud_empty",
+                ReconcileReport::LocalAhead { .. } => "local_ahead",
+                ReconcileReport::CloudAhead { .. } => "cloud_ahead",
+                ReconcileReport::FastForwarded { .. } => "fast_forwarded",
+                ReconcileReport::Conflict(_) => "conflict",
+                ReconcileReport::Offline { .. } => "offline",
+            }
+            .to_string()
+        });
+        engine.set_companion_session_context(id, begun.session, pre_sync_tag, out.warnings.clone());
         self.bus().emit(AppEvent::InstanceChanged { instance: id });
 
-        // 3. lease heartbeats (advisory) while the session lives
+        // 3. lease heartbeats (advisory) and companion sidecar polling while the session lives
+        // Separate threads: a checkpoint upload can take minutes and must never delay a lease heartbeat.
+        // `finish` cancels an upload in flight so the end-of-session snapshot doesn't wait for it.
         let stop = Arc::new(AtomicBool::new(false));
-        let hb = if out.offline {
-            None
-        } else {
-            let (app, stop, session) = (self.clone(), stop.clone(), begun.session);
-            let every = Duration::from_secs((self.settings().lease_ttl_secs / 3).max(10) as u64);
-            Some(std::thread::spawn(move || {
-                let ctx = OpCtx::detached();
-                let mut last = Instant::now();
+        let companion_cancel = CancelToken::new();
+        let hb = {
+            let mut threads = vec![];
+            if !out.offline {
+                let (app, stop, session) = (self.clone(), stop.clone(), begun.session);
+                let lease_every = Duration::from_secs((self.settings().lease_ttl_secs / 3).max(10) as u64);
+                threads.push(std::thread::spawn(move || {
+                    let ctx = OpCtx::detached();
+                    let mut last_lease = Instant::now();
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(200));
+                        if last_lease.elapsed() >= lease_every {
+                            let _ = app.engine().lease_heartbeat(session, &ctx);
+                            last_lease = Instant::now();
+                        }
+                    }
+                }));
+            }
+            let (app, stop, cancel) = (self.clone(), stop.clone(), companion_cancel.clone());
+            let companion_every = Duration::from_secs(2);
+            threads.push(std::thread::spawn(move || {
+                let ctx = OpCtx::new(Arc::new(NullSink), cancel);
+                let mut last_companion = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(200));
-                    if last.elapsed() >= every {
-                        let _ = app.engine().lease_heartbeat(session, &ctx);
-                        last = Instant::now();
+                    if last_companion.elapsed() >= companion_every {
+                        let _ = app.engine().companion_poll_session(
+                            id,
+                            packsync_core::companion::DEFAULT_CHECKPOINT_INTERVAL_MS,
+                            &ctx,
+                        );
+                        last_companion = Instant::now();
                     }
                 }
-            }))
+            }));
+            Some(threads)
         };
-        let finish = |stop: &Arc<AtomicBool>, hb: Option<std::thread::JoinHandle<()>>| {
+        let finish = |stop: &Arc<AtomicBool>, hb: Option<Vec<std::thread::JoinHandle<()>>>| {
             stop.store(true, Ordering::Relaxed);
-            if let Some(h) = hb {
+            companion_cancel.cancel();
+            for h in hb.into_iter().flatten() {
                 let _ = h.join();
             }
         };
@@ -392,9 +474,6 @@ impl App {
                 return Err(e);
             }
         };
-        if handle.forwarded_to_running_launcher {
-            out.warnings.push("Prism was already running, so it started the game itself. PackSync cannot read the game's exit status in this case; install the launcher hooks (or close Prism first) for exact crash detection.".into());
-        }
 
         // 5. wait for the game process, then for it to end
         let patterns = launcher.game_process_patterns(&inst.root);
@@ -421,6 +500,19 @@ impl App {
                 game = Some((pid, ms));
                 break;
             }
+            if let Ok(Some(s_row)) = engine.db().session_get(begun.session)
+                && let Some(st) = engine.verified_session_state(&inst, &s_row)
+            {
+                if st.phase.is_terminal() {
+                    out.game_started = true;
+                    break;
+                }
+                if pid_alive(st.jvm_pid, None) {
+                    let ms = process_start_ms(st.jvm_pid).unwrap_or(st.started_ms);
+                    game = Some((st.jvm_pid, ms));
+                    break;
+                }
+            }
             if let Some(c) = handle.child.as_mut()
                 && let Ok(Some(status)) = c.try_wait()
             {
@@ -440,14 +532,38 @@ impl App {
             }
             std::thread::sleep(t.poll);
         }
-        if let Some((pid, ms)) = game {
+        if let Some((mut pid, mut ms)) = game {
             out.game_started = true;
             let _ = engine.session_running(begun.session, pid, ms);
             ctx.phase(Phase::Launch, "the game is running");
-            while pid_alive(pid, Some(ms)) {
+            let mut last_adopt_check = Instant::now();
+            loop {
+                // The companion poll may adopt a relaunched JVM (lwjgl3ify) as the game; follow it
+                if last_adopt_check.elapsed() >= Duration::from_secs(1) {
+                    last_adopt_check = Instant::now();
+                    if let Ok(Some(s_row)) = engine.db().session_get(begun.session)
+                        && let (Some(p), Some(m)) = (s_row.game_pid, s_row.game_start_ms)
+                        && p != pid
+                    {
+                        (pid, ms) = (p, m);
+                    }
+                }
+                if !pid_alive(pid, Some(ms)) {
+                    break;
+                }
                 std::thread::sleep(t.poll);
             }
         }
+        let hooks_installed = launcher.hook_state(&inst.root).map(|h| h.installed).unwrap_or(false);
+        let take_if_present = || -> bool {
+            let p = signal_path(self, begun.session);
+            if p.exists() {
+                let _ = std::fs::remove_file(&p);
+                true
+            } else {
+                false
+            }
+        };
         if let Some(mut c) = handle.child.take() {
             let end = Instant::now() + t.exit_grace;
             loop {
@@ -458,30 +574,52 @@ impl App {
                         }
                         break;
                     }
-                    Ok(None) if Instant::now() < end => std::thread::sleep(t.poll.min(Duration::from_millis(100))),
-                    _ => break,
+                    Ok(None) => {
+                        if hooks_installed && out.game_started && take_if_present() {
+                            out.clean_signal = true;
+                            break;
+                        }
+                        if Instant::now() >= end {
+                            break;
+                        }
+                        std::thread::sleep(t.poll.min(Duration::from_millis(100)));
+                    }
+                    Err(_) => break,
                 }
             }
         }
         out.launcher_exit_code = launcher_status;
         // The post-exit hook (when installed) reports a clean exit through a signal file.
-        let hooks_installed = launcher.hook_state(&inst.root).map(|h| h.installed).unwrap_or(false);
-        out.clean_signal = if hooks_installed && out.game_started {
-            self.take_clean_signal(begun.session, t.signal_wait, t.poll)
-        } else {
-            false
-        };
+        if !out.clean_signal && hooks_installed && out.game_started {
+            let wait =
+                if launcher_status.is_some() { t.signal_wait.min(Duration::from_secs(2)) } else { t.signal_wait };
+            out.clean_signal = self.take_clean_signal(begun.session, wait, t.poll);
+        }
 
         // 6. save, and upload in the same call (the caller decides whether that is a background job)
         finish(&stop, hb);
         ctx.phase(Phase::Snapshot, "saving the world state");
-        let exit = if game.is_none() {
+        let had_verified_companion = engine
+            .db()
+            .session_get(begun.session)
+            .ok()
+            .flatten()
+            .and_then(|s_row| engine.verified_session_state(&inst, &s_row))
+            .is_some();
+        let exit = if !out.game_started {
             // The game never ran: nothing can have changed in a way that matters; do not blame it on a crash.
             ExitInfo { exit_code: Some(0), clean_signal: true }
         } else {
             ExitInfo { exit_code: launcher_status, clean_signal: out.clean_signal }
         };
         let rep = engine.end_session(begun.session, exit, !opts.no_upload && !out.offline, ctx)?;
+        if forwarded
+            && !out.clean_signal
+            && !had_verified_companion
+            && rep.outcome != packsync_core::manifest::SessionOutcome::Clean
+        {
+            out.warnings.push("Prism was already running, so it started the game itself. PackSync cannot read the game's exit status in this case; install the launcher hooks (or close Prism first) for exact crash detection.".into());
+        }
         if let Some(e) = &rep.upload_error {
             out.warnings.push(format!("The snapshot is saved on this computer but not uploaded yet: {e}"));
         }
@@ -504,12 +642,16 @@ impl App {
                 return HookOutcome::Proceed {
                     messages: vec!["sync is not enabled for this instance".into()],
                     upload: None,
+                    session_opened: false,
+                    background: false,
                 };
             }
             Err(_) => {
                 return HookOutcome::Proceed {
                     messages: vec!["this instance is not registered with PackSync on this computer".into()],
                     upload: None,
+                    session_opened: false,
+                    background: false,
                 };
             }
         };
@@ -518,6 +660,8 @@ impl App {
                 return HookOutcome::Proceed {
                     messages: vec!["PackSync started this game; nothing to do in the hook".into()],
                     upload: None,
+                    session_opened: false,
+                    background: false,
                 };
             }
             Ok(None) => {}
@@ -525,7 +669,10 @@ impl App {
         }
         let block = self.settings().hook_block_on_problem;
         let blocked = |e: &Error, messages: Vec<String>| -> HookOutcome {
-            if block {
+            // Never allow the game to start while an active restore, upload, or writer holds the instance:
+            // booting Minecraft mid-restore could observe a half-applied modpack regardless of offline policy.
+            let must_block = block || matches!(e, Error::Busy(_) | Error::GameRunning(_));
+            if must_block {
                 HookOutcome::Block {
                     message: format!("{e}{}", e.advice().map(|a| format!(" — {a}")).unwrap_or_default()),
                     exit_code: e.exit_code(),
@@ -533,16 +680,21 @@ impl App {
             } else {
                 let mut m = messages;
                 m.push(format!("PackSync did not sync this launch: {e}"));
-                HookOutcome::Proceed { messages: m, upload: None }
+                HookOutcome::Proceed { messages: m, upload: None, session_opened: false, background: false }
             }
         };
+        let _launch_req = engine.mark_launch_requested(id);
         // finish whatever a previous run left half done (a stale session becomes a crash save here)
-        self.close_signalled_sessions(ctx);
+        self.close_signalled_sessions_inner(Some(id), ctx);
         if let Err(e) = engine.recover_before_launch(ctx) {
             messages.push(format!("recovery check failed: {e}"));
         }
         let mut warnings = vec![];
-        let (offline, _rep) = match self.pre_launch_sync(id, ctx, &mut warnings) {
+        let sync_res = self.retry_while_busy(ctx, || {
+            warnings.clear();
+            self.pre_launch_sync(id, ctx, &mut warnings)
+        });
+        let (offline, _rep) = match sync_res {
             Ok((r, off)) => (off, r),
             Err(Error::Conflict(_)) => {
                 if let Some(q) = self.version_question(id, ctx) {
@@ -557,7 +709,9 @@ impl App {
         };
         messages.extend(warnings);
         let token = format!("hook-{}-{}", id, now_ms());
-        match engine.begin_session(id, BeginSession { owner: SessionOwner::Hook, token, offline }, ctx) {
+        match self.retry_while_busy(ctx, || {
+            engine.begin_session(id, BeginSession { owner: SessionOwner::Hook, token: token.clone(), offline }, ctx)
+        }) {
             Ok(b) => {
                 if !b.playing_elsewhere.is_empty() {
                     return HookOutcome::Ask {
@@ -567,9 +721,10 @@ impl App {
                             inst.name
                         ),
                         messages,
+                        offline,
                     };
                 }
-                HookOutcome::Proceed { messages, upload: None }
+                HookOutcome::Proceed { messages, upload: None, session_opened: true, background: !offline }
             }
             Err(e) => blocked(&e, messages),
         }
@@ -615,6 +770,8 @@ impl App {
             return HookOutcome::Proceed {
                 messages: vec!["this instance is not registered with PackSync".into()],
                 upload: None,
+                session_opened: false,
+                background: false,
             };
         };
         let mut messages = vec![];
@@ -623,6 +780,8 @@ impl App {
             return HookOutcome::Proceed {
                 messages: vec!["PackSync started this game and will save it".into()],
                 upload: None,
+                session_opened: false,
+                background: false,
             };
         }
         let sessions: Vec<SessionRow> = engine
@@ -636,9 +795,16 @@ impl App {
             messages.push("no PackSync session was open for this launch".into());
         }
         let mut upload = None;
+        let mut had_online_session = false;
         for s in sessions {
-            match engine.end_session(s.id, ExitInfo { exit_code: None, clean_signal: true }, false, ctx) {
+            let sid = s.id;
+            match self.retry_while_busy(ctx, || {
+                engine.end_session(sid, ExitInfo { exit_code: None, clean_signal: true }, false, ctx)
+            }) {
                 Ok(rep) => {
+                    if !s.offline {
+                        had_online_session = true;
+                    }
                     messages.push(match rep.snapshot {
                         Some(sn) => format!("saved snapshot {} ({:?})", sn.short(), rep.outcome),
                         None => "nothing changed".into(),
@@ -652,6 +818,11 @@ impl App {
         }
         self.bus().emit(AppEvent::InstanceChanged { instance: id });
         ctx.note(Phase::Launch, Level::Info, "post-exit hook finished");
-        HookOutcome::Proceed { messages, upload }
+        HookOutcome::Proceed {
+            messages,
+            upload,
+            session_opened: false,
+            background: upload.is_some() || had_online_session,
+        }
     }
 }
