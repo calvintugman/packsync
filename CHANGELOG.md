@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0
+
+### Smoother, quieter syncing
+- The desktop app now syncs in the background: it retries pending uploads, picks up changes from your other computers, and fast-forwards idle instances without you pressing anything.
+- Faster scans, uploads and restores. Restores fetch blocks in parallel with fewer, larger reads, and no longer write tens of thousands of tiny temporary files.
+- Fewer random failures on Windows: brief file locks from Windows Defender or the Search Indexer are retried instead of failing the scan or restore.
+- Pressing **Play** while a background check is running now takes over from it instead of failing with "busy", and the button shows **Saving…** / **Uploading…** after the game closes.
+- Skips more junk by default: region and level backups (`*.mca.bak`, `level.dat_old`), map renderer and LOD caches (Voxy, BlueMap, Dynmap tiles, JourneyMap caches), `spark` profiles and JVM heap dumps.
+- World saves and mod files are stored in separate packs, so cleanup can reclaim old world versions completely.
+
+### In-game companion support
+- Groundwork for the PackSync Companion mod for GT: New Horizons (1.7.10), released separately. When the mod is installed, PackSync uploads world checkpoints every 10 minutes while you play single-player, tells clean exits from crashes reliably, and follows games that relaunch Java under lwjgl3ify.
+- Checkpoint uploads run on their own thread, so they never delay the session lease, and are cancelled when the game exits so the final save isn't held up.
+
+### Desktop app fixes
+- Dialogs and error notes no longer open behind other windows, get cut off, or flicker on the home screen, and errors can now be dismissed.
+- Viewing rules, changes or diagnostics no longer makes the instance list refresh over and over.
+
 ## 0.2.1
 
 ### PackSync Cloud limits & oversized world handling

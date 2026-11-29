@@ -13,7 +13,7 @@ Every GitHub Release automatically builds a ready-to-publish `PKGBUILD` and `.SR
 3. Copy `PKGBUILD` and `.SRCINFO` (from `packaging/aur/` or from the GitHub Release assets) into that directory, commit, and push:
    ```sh
    git add PKGBUILD .SRCINFO
-   git commit -m "Release packsync-bin 0.2.1"
+   git commit -m "Release packsync-bin 0.3.0"
    git push -u origin master
    ```
 

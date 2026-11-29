@@ -1,6 +1,6 @@
 # Maintainer: Calvin Tugman <122490332+calvintugman@users.noreply.github.com>
 pkgname=packsync-bin
-pkgver=0.2.1
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Steam-Cloud-style sync for Prism Launcher modpacks (mods, configs, and worlds)"
 arch=('x86_64')
@@ -12,7 +12,7 @@ provides=('packsync')
 conflicts=('packsync')
 options=('!strip')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/releases/download/v${pkgver}/packsync-${pkgver}-linux-x86_64.tar.gz")
-sha256sums=('3432fb0a37162cf79d9ab9ff7580db3da3a7dc3219909032a6df8a995d012888')
+sha256sums=('SKIP')
 
 package() {
   local src="${srcdir}/packsync-${pkgver}-linux-x86_64"
